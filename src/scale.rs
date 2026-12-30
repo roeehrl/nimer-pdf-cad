@@ -108,11 +108,13 @@ fn has_scale_keyword(s: &str) -> bool {
     lower.contains("scale")
         || s.contains("קנ״מ")
         || s.contains("קנ\"מ")
+        || s.contains("קנ''מ")
         || s.contains("קנ'מ")
         || s.contains("קנה מידה")
         || s.contains("ק.נ.מ")
         || s.contains("מ״נק")
         || s.contains("מ\"נק")
+        || s.contains("מ''נק")
 }
 
 fn extract_scale_denominators(s: &str, allow_reversed_rtl_ratio: bool) -> Vec<u32> {
@@ -557,10 +559,13 @@ pub fn parse_spot_elevation_m(raw: &str) -> Option<f64> {
     // Check each whitespace-separated token so both standalone "±0.00" and "מפלס +3.20" match.
     for tok in trimmed.split_whitespace() {
         let stripped = tok
+            .replace("%%p", "±")
+            .replace("%%P", "±")
             .trim_end_matches("מ׳")
             .trim_end_matches("מ'")
             .trim_end_matches('m')
-            .trim_matches(|c| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'));
+            .trim_matches(|c| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'))
+            .to_string();
         let (sign, rest) = if let Some(r) = stripped.strip_prefix('±') {
             (0.0, r)
         } else if let Some(r) = stripped
@@ -574,6 +579,12 @@ pub fn parse_spot_elevation_m(raw: &str) -> Option<f64> {
             .strip_prefix('-')
             .or_else(|| stripped.strip_prefix('–'))
         {
+            (-1.0, r)
+        } else if let Some(r) = stripped.strip_suffix('±') {
+            (0.0, r)
+        } else if let Some(r) = stripped.strip_suffix('+') {
+            (1.0, r)
+        } else if let Some(r) = stripped.strip_suffix('-') {
             (-1.0, r)
         } else {
             continue;

@@ -261,12 +261,22 @@ impl ParsedPdfFont {
             return out;
         }
 
+        // Detect DOS-862 single-byte Hebrew runs (0x80..=0x9A + 0x9E '±') when cmap/differences are empty.
+        let all_dos862 = !self.is_two_byte_cid
+            && self.cmap.is_empty()
+            && bytes.iter().any(|&b| (0x80..=0x9A).contains(&b))
+            && bytes
+                .iter()
+                .all(|&b| b < 0x80 || (0x80..=0x9A).contains(&b) || b == 0x9E);
+
         for &b in bytes {
             let code = b as u32;
             let s = if let Some(mapped) = self.cmap.get(&code) {
                 mapped.clone()
             } else if let Some(diff_str) = self.differences.get(&b) {
                 diff_str.clone()
+            } else if all_dos862 {
+                decode_dos862_byte(b).to_string()
             } else {
                 decode_win1255_byte(b).to_string()
             };
@@ -383,6 +393,8 @@ fn parse_pdf_font(doc: &Document, fallback_key: &str, fd: &Dictionary) -> Parsed
             .unwrap_or_else(|| fallback_key.to_string()),
         ..ParsedPdfFont::default()
     };
+    let mut font_descriptor_dict: Option<&Dictionary> = None;
+    let mut cid_to_gid_map: Option<BTreeMap<u32, u16>> = None;
 
     let subtype = fd
         .get(b"Subtype")
@@ -405,10 +417,30 @@ fn parse_pdf_font(doc: &Document, fallback_key: &str, fd: &Dictionary) -> Parsed
                             parse_cid_w_array(doc, w_arr, &mut font.cid_widths);
                         }
                     }
+                    if let Ok(fdesc_obj) = first.get(b"FontDescriptor") {
+                        font_descriptor_dict = resolve_dict(doc, fdesc_obj);
+                    }
+                    if let Ok(c2g_obj) = first.get(b"CIDToGIDMap") {
+                        if let Some(stream) = resolve_stream(doc, c2g_obj) {
+                            if let Ok(raw_map) = decompress_pdf_stream_with_doc(doc, stream) {
+                                let mut m = BTreeMap::new();
+                                for (cid, chunk) in raw_map.chunks_exact(2).enumerate() {
+                                    let gid = u16::from_be_bytes([chunk[0], chunk[1]]);
+                                    if gid != 0 {
+                                        m.insert(cid as u32, gid);
+                                    }
+                                }
+                                cid_to_gid_map = Some(m);
+                            }
+                        }
+                    }
                 }
             }
         }
     } else {
+        if let Ok(fdesc_obj) = fd.get(b"FontDescriptor") {
+            font_descriptor_dict = resolve_dict(doc, fdesc_obj);
+        }
         if subtype == "Type3" {
             if let Ok(fm_obj) = fd.get(b"FontMatrix") {
                 if let Some(arr) = resolve_array(doc, fm_obj) {
@@ -472,7 +504,79 @@ fn parse_pdf_font(doc: &Document, fallback_key: &str, fd: &Dictionary) -> Parsed
         }
     }
 
+    // Fallback: embedded TrueType `/FontFile2` cmap inversion when `/ToUnicode` is absent/incomplete.
+    if font.cmap.is_empty() {
+        if let Some(fdesc) = font_descriptor_dict {
+            if let Ok(ff2_obj) = fdesc.get(b"FontFile2") {
+                if let Some(stream) = resolve_stream(doc, ff2_obj) {
+                    if let Ok(ttf_bytes) = decompress_pdf_stream_with_doc(doc, stream) {
+                        populate_cmap_from_fontfile2(
+                            &ttf_bytes,
+                            font.is_two_byte_cid,
+                            cid_to_gid_map.as_ref(),
+                            &mut font.cmap,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     font
+}
+
+fn populate_cmap_from_fontfile2(
+    ttf_bytes: &[u8],
+    is_cid: bool,
+    cid_to_gid: Option<&BTreeMap<u32, u16>>,
+    out_cmap: &mut BTreeMap<u32, String>,
+) {
+    let Ok(face) = ttf_parser::Face::parse(ttf_bytes, 0) else {
+        return;
+    };
+    let Some(cmap_table) = face.tables().cmap else {
+        return;
+    };
+    let mut gid_to_char: BTreeMap<u16, char> = BTreeMap::new();
+    let mut byte_to_char: BTreeMap<u32, char> = BTreeMap::new();
+    for sub in cmap_table.subtables {
+        let is_unicode = sub.is_unicode();
+        sub.codepoints(|cp| {
+            if let Some(gid) = sub.glyph_index(cp) {
+                let decoded_char = if is_unicode {
+                    char::from_u32(cp)
+                } else if (0xE0..=0xFA).contains(&cp) {
+                    char::from_u32(0x05D0 + (cp - 0xE0))
+                } else {
+                    char::from_u32(cp)
+                };
+                if let Some(ch) = decoded_char {
+                    gid_to_char.entry(gid.0).or_insert(ch);
+                    if cp <= 0xFF && !is_cid {
+                        byte_to_char.entry(cp).or_insert(ch);
+                    }
+                }
+            }
+        });
+    }
+    if is_cid {
+        if let Some(c2g) = cid_to_gid {
+            for (&cid, &gid) in c2g {
+                if let Some(&ch) = gid_to_char.get(&gid) {
+                    out_cmap.entry(cid).or_insert_with(|| ch.to_string());
+                }
+            }
+        } else {
+            // Identity CIDToGIDMap: CID == GID
+            for (gid, ch) in gid_to_char {
+                out_cmap.entry(gid as u32).or_insert_with(|| ch.to_string());
+            }
+        }
+    } else {
+        for (code, ch) in byte_to_char {
+            out_cmap.entry(code).or_insert_with(|| ch.to_string());
+        }
+    }
 }
 
 fn parse_cid_w_array(doc: &Document, w_arr: &[Object], out: &mut BTreeMap<u32, f64>) {
@@ -781,6 +885,17 @@ fn glyph_name_to_unicode(gname: &str) -> Option<String> {
     Some(ch.to_string())
 }
 
+fn decode_dos862_byte(b: u8) -> char {
+    match b {
+        0x00..=0x7F => b as char,
+        0x80..=0x9A => char::from_u32(0x05D0 + (b - 0x80) as u32).unwrap_or('?'),
+        0x9E | 0xF1 => '±',
+        0xF8 => '°',
+        0xFD => '²',
+        _ => b as char,
+    }
+}
+
 fn decode_win1255_byte(b: u8) -> char {
     match b {
         0x20..=0x7E => b as char,
@@ -788,11 +903,14 @@ fn decode_win1255_byte(b: u8) -> char {
         0x97 => '—',
         0xA4 => '₪',
         0xAA => '×',
+        0xBA => '÷',
         0xB0 => '°',
         0xB1 => '±',
         0xB2 => '²',
         0xB3 => '³',
-        0xC0..=0xDA => b as char,
+        0xC0..=0xD6 => char::from_u32(0x05B0 + (b - 0xC0) as u32).unwrap_or(' '),
+        0xD7 => '׳',
+        0xD8 => '״',
         0xE0..=0xFA => char::from_u32(0x05D0 + (b - 0xE0) as u32).unwrap_or('?'),
         _ => b as char,
     }
@@ -1550,8 +1668,9 @@ impl<'a> StreamInterpreter<'a> {
         if raw_text.trim().is_empty() {
             return;
         }
+        let clean_raw = normalize_pdf_hebrew_text(&raw_text);
 
-        let has_heb = contains_hebrew(&raw_text);
+        let has_heb = contains_hebrew(&clean_raw);
         let logical_text = if has_heb {
             // Inspect consecutive Hebrew glyph baseline projections:
             // - Decreasing `proj_x` => stream order is ALREADY logical RTL (e.g., positioned via `TJ`).
@@ -1571,13 +1690,15 @@ impl<'a> StreamInterpreter<'a> {
                     prev_heb_proj = Some(proj_x);
                 }
             }
-            if ltr_steps > rtl_steps {
-                visual_to_logical_rtl(&raw_text)
+            if ltr_steps > rtl_steps
+                || (ltr_steps == 0 && rtl_steps == 0 && looks_visual_hebrew_pdf(&clean_raw))
+            {
+                visual_to_logical_rtl(&clean_raw)
             } else {
-                raw_text.clone()
+                clean_raw.clone()
             }
         } else {
-            raw_text.clone()
+            clean_raw.clone()
         };
 
         // Visual leftmost anchor & visual width along the baseline
@@ -1604,6 +1725,104 @@ impl<'a> StreamInterpreter<'a> {
             layer: self.active_layer.clone(),
         });
     }
+}
+
+fn normalize_pdf_hebrew_text(input: &str) -> String {
+    let stripped: String = input
+        .chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+        })
+        .collect();
+    if !stripped.contains("''") {
+        return stripped;
+    }
+    let chars: Vec<char> = stripped.chars().collect();
+    let mut out = String::with_capacity(stripped.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if i + 1 < chars.len() && chars[i] == '\'' && chars[i + 1] == '\'' {
+            let prev_heb = i > 0 && is_hebrew_char(chars[i - 1]);
+            let next_heb = i + 2 < chars.len() && is_hebrew_char(chars[i + 2]);
+            if prev_heb || next_heb {
+                out.push('"');
+                i += 2;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn looks_visual_hebrew_pdf(s: &str) -> bool {
+    const REVERSED: &[&str] = &[
+        "ד\"ממ",
+        "ד״ממ",
+        "ק\"ממ",
+        "ק״ממ",
+        "מ\"נק",
+        "מ״נק",
+        "ר\"מ",
+        "ר״מ",
+        "המוק",
+        "תמוק",
+        "עקרק",
+        "ףתרמ",
+        "ןולס",
+        "חבטמ",
+        "בוטר",
+        "רדח",
+        "תספרמ",
+        "םיתוריש",
+        "החלקמ",
+    ];
+    const LOGICAL: &[&str] = &[
+        "ממ\"ד",
+        "ממ״ד",
+        "ממ\"ק",
+        "ממ״ק",
+        "קנ\"מ",
+        "קנ״מ",
+        "מ\"ר",
+        "מ״ר",
+        "קומה",
+        "קומת",
+        "קרקע",
+        "מרתף",
+        "סלון",
+        "מטבח",
+        "רטוב",
+        "חדר",
+        "מרפסת",
+        "שירותים",
+        "מקלחת",
+    ];
+    let rev_hits = REVERSED.iter().filter(|w| s.contains(**w)).count();
+    let fwd_hits = LOGICAL.iter().filter(|w| s.contains(**w)).count();
+    if rev_hits > fwd_hits {
+        return true;
+    }
+    if fwd_hits == 0 {
+        for w in s.split(|c: char| !is_hebrew_char(c) && !matches!(c, '"' | '״' | '\'' | '׳')) {
+            if w.contains('"') || w.contains('״') || w.contains('\'') || w.contains('׳') {
+                continue;
+            }
+            let letters: Vec<char> = w.chars().filter(|&c| is_hebrew_char(c)).collect();
+            if letters.len() >= 2 && matches!(letters[0], 'ך' | 'ם' | 'ן' | 'ף' | 'ץ') {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 enum TjElem {
