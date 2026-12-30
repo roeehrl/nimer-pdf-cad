@@ -202,6 +202,7 @@ struct ExtGStateEntry {
 struct ParsedPdfFont {
     name: String,
     is_two_byte_cid: bool,
+    codespace_ranges: Vec<(usize, u32, u32)>,
     cmap: BTreeMap<u32, String>,
     differences: BTreeMap<u8, String>,
     first_char: u32,
@@ -217,6 +218,7 @@ impl Default for ParsedPdfFont {
         Self {
             name: "DefaultFont".to_string(),
             is_two_byte_cid: false,
+            codespace_ranges: Vec::new(),
             cmap: BTreeMap::new(),
             differences: BTreeMap::new(),
             first_char: 0,
@@ -244,6 +246,54 @@ impl ParsedPdfFont {
 
     fn decode_bytes(&self, bytes: &[u8]) -> Vec<(u32, String)> {
         let mut out = Vec::new();
+        let has_mixed_ranges = self.codespace_ranges.iter().any(|r| r.0 == 1)
+            && self.codespace_ranges.iter().any(|r| r.0 == 2);
+        if has_mixed_ranges {
+            let mut i = 0;
+            while i < bytes.len() {
+                let b1 = bytes[i] as u32;
+                let in_one = self
+                    .codespace_ranges
+                    .iter()
+                    .any(|&(len, lo, hi)| len == 1 && (lo..=hi).contains(&b1));
+                let matched_two = if !in_one && i + 1 < bytes.len() {
+                    let b2 = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as u32;
+                    self.codespace_ranges
+                        .iter()
+                        .any(|&(len, lo, hi)| len == 2 && (lo..=hi).contains(&b2))
+                } else {
+                    false
+                };
+                let (code, step) = if matched_two {
+                    (u16::from_be_bytes([bytes[i], bytes[i + 1]]) as u32, 2)
+                } else if !in_one && i + 1 < bytes.len() {
+                    let b2 = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as u32;
+                    if self.cmap.contains_key(&b2) {
+                        (b2, 2)
+                    } else {
+                        (b1, 1)
+                    }
+                } else {
+                    (b1, 1)
+                };
+                let s = if let Some(mapped) = self.cmap.get(&code) {
+                    mapped.clone()
+                } else if step == 1 {
+                    if let Some(diff_str) = self.differences.get(&bytes[i]) {
+                        diff_str.clone()
+                    } else {
+                        decode_win1255_byte(bytes[i]).to_string()
+                    }
+                } else if let Some(ch) = char::from_u32(code) {
+                    ch.to_string()
+                } else {
+                    String::new()
+                };
+                out.push((code, s));
+                i += step;
+            }
+            return out;
+        }
         if self.is_two_byte_cid && bytes.len() >= 2 && bytes.len() % 2 == 0 {
             let mut i = 0;
             while i + 1 < bytes.len() {
@@ -495,8 +545,9 @@ fn parse_pdf_font(doc: &Document, fallback_key: &str, fd: &Dictionary) -> Parsed
         if let Some(stream) = resolve_stream(doc, tu_obj) {
             if let Ok(cmap_bytes) = decompress_pdf_stream_with_doc(doc, stream) {
                 let cmap_text = String::from_utf8_lossy(&cmap_bytes);
-                let (cmap, two_byte_cs) = parse_tounicode_cmap(&cmap_text);
+                let (cmap, two_byte_cs, ranges) = parse_tounicode_cmap_with_ranges(&cmap_text);
                 font.cmap = cmap;
+                font.codespace_ranges = ranges;
                 if two_byte_cs {
                     font.is_two_byte_cid = true;
                 }
@@ -504,19 +555,18 @@ fn parse_pdf_font(doc: &Document, fallback_key: &str, fd: &Dictionary) -> Parsed
         }
     }
 
-    // Fallback: embedded TrueType `/FontFile2` cmap inversion when `/ToUnicode` is absent/incomplete.
-    if font.cmap.is_empty() {
-        if let Some(fdesc) = font_descriptor_dict {
-            if let Ok(ff2_obj) = fdesc.get(b"FontFile2") {
-                if let Some(stream) = resolve_stream(doc, ff2_obj) {
-                    if let Ok(ttf_bytes) = decompress_pdf_stream_with_doc(doc, stream) {
-                        populate_cmap_from_fontfile2(
-                            &ttf_bytes,
-                            font.is_two_byte_cid,
-                            cid_to_gid_map.as_ref(),
-                            &mut font.cmap,
-                        );
-                    }
+    // Merge embedded TrueType `/FontFile2` cmap for missing glyphs (including Hebrew)
+    // even when `/ToUnicode` is absent or only partially populated.
+    if let Some(fdesc) = font_descriptor_dict {
+        if let Ok(ff2_obj) = fdesc.get(b"FontFile2") {
+            if let Some(stream) = resolve_stream(doc, ff2_obj) {
+                if let Ok(ttf_bytes) = decompress_pdf_stream_with_doc(doc, stream) {
+                    populate_cmap_from_fontfile2(
+                        &ttf_bytes,
+                        font.is_two_byte_cid,
+                        cid_to_gid_map.as_ref(),
+                        &mut font.cmap,
+                    );
                 }
             }
         }
@@ -620,8 +670,17 @@ fn parse_cid_w_array(doc: &Document, w_arr: &[Object], out: &mut BTreeMap<u32, f
 // ---------------------------------------------------------------------------
 
 pub fn parse_tounicode_cmap(cmap_src: &str) -> (BTreeMap<u32, String>, bool) {
+    let (map, is_two_byte, _) = parse_tounicode_cmap_with_ranges(cmap_src);
+    (map, is_two_byte)
+}
+
+type ParsedCmapResult = (BTreeMap<u32, String>, bool, Vec<(usize, u32, u32)>);
+
+pub fn parse_tounicode_cmap_with_ranges(cmap_src: &str) -> ParsedCmapResult {
     let mut map = BTreeMap::new();
-    let mut is_two_byte = false;
+    let mut codespace_ranges = Vec::new();
+    let mut has_one_byte = false;
+    let mut has_two_byte = false;
 
     let tokens = tokenize_cmap(cmap_src);
     let mut i = 0;
@@ -629,13 +688,24 @@ pub fn parse_tounicode_cmap(cmap_src: &str) -> (BTreeMap<u32, String>, bool) {
         match tokens[i].as_str() {
             "begincodespacerange" => {
                 i += 1;
-                while i < tokens.len() && tokens[i] != "endcodespacerange" {
-                    if let Some(hex) = strip_angle_hex(&tokens[i]) {
-                        if hex.len() >= 4 {
-                            is_two_byte = true;
+                while i + 1 < tokens.len() && tokens[i] != "endcodespacerange" {
+                    if let (Some(lo_hex), Some(hi_hex)) =
+                        (strip_angle_hex(&tokens[i]), strip_angle_hex(&tokens[i + 1]))
+                    {
+                        let byte_len = lo_hex.len().div_ceil(2);
+                        if byte_len >= 2 {
+                            has_two_byte = true;
+                        } else if byte_len == 1 {
+                            has_one_byte = true;
                         }
+                        if let (Some(lo), Some(hi)) = (parse_hex_u32(lo_hex), parse_hex_u32(hi_hex))
+                        {
+                            codespace_ranges.push((byte_len, lo, hi));
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
                     }
-                    i += 1;
                 }
             }
             "beginbfchar" => {
@@ -720,7 +790,8 @@ pub fn parse_tounicode_cmap(cmap_src: &str) -> (BTreeMap<u32, String>, bool) {
         i += 1;
     }
 
-    (map, is_two_byte)
+    let is_two_byte = has_two_byte && !has_one_byte;
+    (map, is_two_byte, codespace_ranges)
 }
 
 fn tokenize_cmap(src: &str) -> Vec<String> {
@@ -923,6 +994,7 @@ fn decode_win1255_byte(b: u8) -> char {
 #[derive(Debug, Clone)]
 struct GraphicsState {
     ctm: Matrix2d,
+    clip_bbox: Option<[f64; 4]>,
     stroke_color: ColorRgba,
     fill_color: ColorRgba,
     stroke_alpha: f64,
@@ -938,6 +1010,7 @@ impl Default for GraphicsState {
     fn default() -> Self {
         Self {
             ctm: Matrix2d::identity(),
+            clip_bbox: None,
             stroke_color: ColorRgba::BLACK,
             fill_color: ColorRgba::BLACK,
             stroke_alpha: 1.0,
@@ -1100,22 +1173,27 @@ impl<'a> StreamInterpreter<'a> {
     ) {
         self.flush_open_subpath(close_first);
         if !self.subpaths.is_empty() && (do_stroke || do_fill) {
-            let subpaths = std::mem::take(&mut self.subpaths);
-            self.painted_paths.push(RawPaintedPath {
-                subpaths,
-                stroke: if do_stroke {
-                    Some(self.state.to_stroke_style())
-                } else {
-                    None
-                },
-                fill: if do_fill {
-                    Some(self.state.effective_fill_color())
-                } else {
-                    None
-                },
-                even_odd_fill: even_odd,
-                layer: self.active_layer.clone(),
-            });
+            let mut subpaths = std::mem::take(&mut self.subpaths);
+            if let Some(clip) = self.state.clip_bbox {
+                subpaths = clip_subpaths_to_bbox(subpaths, clip);
+            }
+            if !subpaths.is_empty() {
+                self.painted_paths.push(RawPaintedPath {
+                    subpaths,
+                    stroke: if do_stroke {
+                        Some(self.state.to_stroke_style())
+                    } else {
+                        None
+                    },
+                    fill: if do_fill {
+                        Some(self.state.effective_fill_color())
+                    } else {
+                        None
+                    },
+                    even_odd_fill: even_odd,
+                    layer: self.active_layer.clone(),
+                });
+            }
         }
         self.clear_current_path();
     }
@@ -1126,7 +1204,13 @@ impl<'a> StreamInterpreter<'a> {
         resources: &ScopeResources,
         depth: usize,
     ) -> Result<(), PdfCadError> {
-        if depth > 64 || content_bytes.is_empty() {
+        if depth > 64 {
+            self.report.warnings.push(
+                "Maximum Form XObject nesting depth (64) exceeded; content truncated".to_string(),
+            );
+            return Ok(());
+        }
+        if content_bytes.is_empty() {
             return Ok(());
         }
         let content = Content::decode(content_bytes)
@@ -1434,6 +1518,60 @@ impl<'a> StreamInterpreter<'a> {
                                             }
                                         }
                                     }
+                                    if let Ok(bbox_obj) = xstream.dict.get(b"BBox") {
+                                        if let Some(arr) = resolve_array(self.doc, bbox_obj) {
+                                            if arr.len() >= 4 {
+                                                if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+                                                    obj_as_f64(&arr[0]),
+                                                    obj_as_f64(&arr[1]),
+                                                    obj_as_f64(&arr[2]),
+                                                    obj_as_f64(&arr[3]),
+                                                ) {
+                                                    let corners = [
+                                                        self.state
+                                                            .ctm
+                                                            .transform_point(Point2::new(x0, y0)),
+                                                        self.state
+                                                            .ctm
+                                                            .transform_point(Point2::new(x1, y0)),
+                                                        self.state
+                                                            .ctm
+                                                            .transform_point(Point2::new(x1, y1)),
+                                                        self.state
+                                                            .ctm
+                                                            .transform_point(Point2::new(x0, y1)),
+                                                    ];
+                                                    let min_x = corners
+                                                        .iter()
+                                                        .map(|p| p.x)
+                                                        .fold(f64::INFINITY, f64::min);
+                                                    let min_y = corners
+                                                        .iter()
+                                                        .map(|p| p.y)
+                                                        .fold(f64::INFINITY, f64::min);
+                                                    let max_x = corners
+                                                        .iter()
+                                                        .map(|p| p.x)
+                                                        .fold(f64::NEG_INFINITY, f64::max);
+                                                    let max_y = corners
+                                                        .iter()
+                                                        .map(|p| p.y)
+                                                        .fold(f64::NEG_INFINITY, f64::max);
+                                                    let form_clip = [min_x, min_y, max_x, max_y];
+                                                    self.state.clip_bbox =
+                                                        Some(match self.state.clip_bbox {
+                                                            Some(prev) => [
+                                                                prev[0].max(form_clip[0]),
+                                                                prev[1].max(form_clip[1]),
+                                                                prev[2].min(form_clip[2]),
+                                                                prev[3].min(form_clip[3]),
+                                                            ],
+                                                            None => form_clip,
+                                                        });
+                                                }
+                                            }
+                                        }
+                                    }
                                     let form_res = xstream
                                         .dict
                                         .get(b"Resources")
@@ -1448,15 +1586,33 @@ impl<'a> StreamInterpreter<'a> {
                                             )
                                         })
                                         .unwrap_or_else(|| resources.clone());
-                                    let exec_res =
-                                        match decompress_pdf_stream_with_doc(self.doc, xstream) {
-                                            Ok(bytes) => self.execute_content_bytes(
-                                                &bytes,
-                                                &form_res,
-                                                depth + 1,
-                                            ),
-                                            Err(_) => Ok(()),
-                                        };
+                                    let exec_res = match decompress_pdf_stream_with_doc(
+                                        self.doc, xstream,
+                                    ) {
+                                        Ok(bytes) => {
+                                            self.execute_content_bytes(&bytes, &form_res, depth + 1)
+                                        }
+                                        Err(err) => {
+                                            self.report.counts.lost += 1;
+                                            self.report.warnings.push(format!(
+                                                    "Failed to decompress Form XObject {xname} ({}:{}): {err}",
+                                                    xid.0, xid.1
+                                                ));
+                                            self.report.items.push(ReportItem {
+                                                    status: ReportStatus::Lost,
+                                                    handle: format!("{}:{}", xid.0, xid.1),
+                                                    entity_type: "XObject/Form".to_string(),
+                                                    sheet: self.sheet_name.clone(),
+                                                    message_he: format!(
+                                                        "כשל בפריסת Form XObject ({xname}): {err}"
+                                                    ),
+                                                    message_en: format!(
+                                                        "Failed to decompress Form XObject ({xname}): {err}"
+                                                    ),
+                                                });
+                                            Ok(())
+                                        }
+                                    };
                                     if let Some(prev) = self.state_stack.pop() {
                                         self.state = prev;
                                     }
@@ -1711,6 +1867,16 @@ impl<'a> StreamInterpreter<'a> {
             .map(|g| g.1 + g.2.max(0.0))
             .fold(f64::NEG_INFINITY, f64::max);
         let visual_width_pt = (max_right - min_rec.1).max(0.0);
+        if let Some(clip) = self.state.clip_bbox {
+            let p = min_rec.0;
+            if p.x < clip[0] - 1e-4
+                || p.x > clip[2] + 1e-4
+                || p.y < clip[1] - 1e-4
+                || p.y > clip[3] + 1e-4
+            {
+                return;
+            }
+        }
 
         self.text_runs.push(RawTextRun {
             text: logical_text,
@@ -1725,6 +1891,115 @@ impl<'a> StreamInterpreter<'a> {
             layer: self.active_layer.clone(),
         });
     }
+}
+
+fn clip_segment_liang_barsky(a: Point2, b: Point2, clip: [f64; 4]) -> Option<(Point2, Point2)> {
+    let [xmin, ymin, xmax, ymax] = clip;
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    for (p, q) in [
+        (-dx, a.x - xmin),
+        (dx, xmax - a.x),
+        (-dy, a.y - ymin),
+        (dy, ymax - a.y),
+    ] {
+        if p.abs() <= 1e-12 {
+            if q < -1e-6 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    Some((
+        Point2::new(a.x + t0 * dx, a.y + t0 * dy),
+        Point2::new(a.x + t1 * dx, a.y + t1 * dy),
+    ))
+}
+
+fn clip_subpaths_to_bbox(subpaths: Vec<RawSubpath>, clip: [f64; 4]) -> Vec<RawSubpath> {
+    let [xmin, ymin, xmax, ymax] = clip;
+    let mut out = Vec::new();
+    for sp in subpaths {
+        let mut cur_segs = Vec::new();
+        let mut all_inside = true;
+        for seg in sp.segments {
+            match seg {
+                RawSegment::Line(a, b) => {
+                    if let Some((ca, cb)) = clip_segment_liang_barsky(a, b, clip) {
+                        if ca.distance_to(a) > 1e-6 || cb.distance_to(b) > 1e-6 {
+                            all_inside = false;
+                            if !cur_segs.is_empty() {
+                                out.push(RawSubpath {
+                                    segments: std::mem::take(&mut cur_segs),
+                                    closed: false,
+                                });
+                            }
+                            out.push(RawSubpath {
+                                segments: vec![RawSegment::Line(ca, cb)],
+                                closed: false,
+                            });
+                        } else {
+                            cur_segs.push(RawSegment::Line(a, b));
+                        }
+                    } else {
+                        all_inside = false;
+                        if !cur_segs.is_empty() {
+                            out.push(RawSubpath {
+                                segments: std::mem::take(&mut cur_segs),
+                                closed: false,
+                            });
+                        }
+                    }
+                }
+                RawSegment::Cubic(p0, p1, p2, p3) => {
+                    let bx0 = p0.x.min(p1.x).min(p2.x).min(p3.x);
+                    let by0 = p0.y.min(p1.y).min(p2.y).min(p3.y);
+                    let bx1 = p0.x.max(p1.x).max(p2.x).max(p3.x);
+                    let by1 = p0.y.max(p1.y).max(p2.y).max(p3.y);
+                    if bx1 < xmin - 1e-6
+                        || bx0 > xmax + 1e-6
+                        || by1 < ymin - 1e-6
+                        || by0 > ymax + 1e-6
+                    {
+                        all_inside = false;
+                        if !cur_segs.is_empty() {
+                            out.push(RawSubpath {
+                                segments: std::mem::take(&mut cur_segs),
+                                closed: false,
+                            });
+                        }
+                    } else {
+                        cur_segs.push(RawSegment::Cubic(p0, p1, p2, p3));
+                    }
+                }
+            }
+        }
+        if !cur_segs.is_empty() {
+            out.push(RawSubpath {
+                segments: cur_segs,
+                closed: sp.closed && all_inside,
+            });
+        }
+    }
+    out
 }
 
 fn normalize_pdf_hebrew_text(input: &str) -> String {
@@ -2261,11 +2536,14 @@ fn decompress_pdf_stream_inner(
             "ASCIIHexDecode" | "AHx" => decode_ascii_hex(&data)?,
             "RunLengthDecode" | "RL" => decode_run_length(&data)?,
             _ => {
-                // Delegate any remaining filter (e.g. single-filter image streams) to lopdf.
+                // Delegate any remaining filter (e.g. single-filter image streams) to lopdf,
+                // never returning raw compressed bytes on failure.
                 if filters.len() == 1 {
-                    return stream
-                        .decompressed_content()
-                        .or_else(|_| Ok(stream.content.clone()));
+                    return stream.decompressed_content().map_err(|e| {
+                        PdfCadError::PdfParse(format!(
+                            "Unsupported or undecodable PDF filter '{filter}': {e}"
+                        ))
+                    });
                 }
                 return Err(PdfCadError::PdfParse(format!(
                     "Unsupported PDF filter '{filter}' in filter chain"
@@ -2565,9 +2843,36 @@ fn decode_tiff_predictor_2(
                 }
             }
         }
+        1 | 2 | 4 => {
+            // Bit-packed sub-byte TIFF Predictor 2: unpack MSB-first samples,
+            // accumulate modulo 2^bpc per color channel, and repack MSB-first.
+            let mask = (1u8 << bpc) - 1;
+            let samples_per_row = columns * colors;
+            for row in out.chunks_mut(row_bytes) {
+                let mut samples = Vec::with_capacity(samples_per_row);
+                for s in 0..samples_per_row {
+                    let bit_offset = s * bpc;
+                    let byte_idx = bit_offset / 8;
+                    if byte_idx >= row.len() {
+                        break;
+                    }
+                    let shift = 8 - bpc - (bit_offset % 8);
+                    samples.push((row[byte_idx] >> shift) & mask);
+                }
+                for i in colors..samples.len() {
+                    samples[i] = samples[i].wrapping_add(samples[i - colors]) & mask;
+                }
+                row.fill(0);
+                for (s, val) in samples.into_iter().enumerate() {
+                    let bit_offset = s * bpc;
+                    let byte_idx = bit_offset / 8;
+                    let shift = 8 - bpc - (bit_offset % 8);
+                    row[byte_idx] |= (val & mask) << shift;
+                }
+            }
+        }
         _ => {
-            // Sub-byte or non-standard bit depth fallback (rare in CAD streams)
-            let bpp = (colors * bpc).div_ceil(8);
+            let bpp = (colors * bpc).div_ceil(8).max(1);
             for row in out.chunks_mut(row_bytes) {
                 for i in bpp..row.len() {
                     row[i] = row[i].wrapping_add(row[i - bpp]);

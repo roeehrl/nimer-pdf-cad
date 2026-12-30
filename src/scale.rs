@@ -271,7 +271,9 @@ pub(crate) fn match_dimension_line_for_text(
         let along = ((text_center.x - ln.mid.x) * ln.ux + (text_center.y - ln.mid.y) * ln.uy).abs();
 
         let max_perp = (font_size_pt * 3.2).max(24.0);
-        if perp <= max_perp && along <= ln.len_pt * 0.35 {
+        // Allow slightly shifted/overflowing labels on short dimension baselines (e.g. "90" / "0.60").
+        let max_along = (ln.len_pt * 0.35).max(font_size_pt * 1.5).max(16.0);
+        if perp <= max_perp && along <= max_along {
             let has_ticks = has_dimension_ticks(ln, entities);
             let score = perp + along * 0.5 - if has_ticks { 15.0 } else { 0.0 };
             if best_line.map_or(true, |(_, _, best_s)| score < best_s) {
@@ -296,8 +298,8 @@ fn find_witness_endpoints(
     ln: &DimLineCandidate,
     entities: &[CadEntity],
 ) -> Option<(Point2, Point2)> {
-    let mut best_p0: Option<(Point2, f64)> = None;
-    let mut best_p1: Option<(Point2, f64)> = None;
+    let mut cands_p0: Vec<(Point2, f64, f64)> = Vec::new(); // (far_pt, far_dist, line_width_pt)
+    let mut cands_p1: Vec<(Point2, f64, f64)> = Vec::new();
     let nx = -ln.uy;
     let ny = ln.ux;
 
@@ -305,7 +307,10 @@ fn find_witness_endpoints(
         if idx == ln.entity_index {
             continue;
         }
-        if let CadEntity::Line { start, end, .. } = ent {
+        if let CadEntity::Line {
+            start, end, style, ..
+        } = ent
+        {
             let len = start.distance_to(*end);
             if !(3.0..=240.0).contains(&len) {
                 continue;
@@ -317,7 +322,7 @@ fn find_witness_endpoints(
             if dot > 0.25 {
                 continue;
             }
-            for (end_pt, best) in [(ln.p0, &mut best_p0), (ln.p1, &mut best_p1)] {
+            for (end_pt, cands) in [(ln.p0, &mut cands_p0), (ln.p1, &mut cands_p1)] {
                 if point_to_segment_dist(end_pt, *start, *end) <= 2.5 {
                     // Pick the endpoint of the witness line farther from the dimension line.
                     let d_start = ((start.x - end_pt.x) * nx + (start.y - end_pt.y) * ny).abs();
@@ -327,18 +332,29 @@ fn find_witness_endpoints(
                     } else {
                         (*end, d_end)
                     };
-                    if far_dist >= 3.0 && best.map_or(true, |(_, bd)| far_dist > bd) {
-                        *best = Some((far_pt, far_dist));
+                    if far_dist >= 3.0 {
+                        cands.push((far_pt, far_dist, style.line_width_pt));
                     }
                 }
             }
         }
     }
 
-    match (best_p0, best_p1) {
-        (Some((p0, _)), Some((p1, _))) => Some((p0, p1)),
-        _ => None,
+    // Prefer thin, symmetric witness-line pairs over thick or asymmetric architectural walls.
+    let mut best_pair: Option<((Point2, Point2), f64)> = None;
+    for &(p0, d0, w0) in &cands_p0 {
+        for &(p1, d1, w1) in &cands_p1 {
+            let max_d = d0.max(d1).max(1.0);
+            let sym_penalty = ((d0 - d1).abs() / max_d) * 10.0;
+            let width_penalty = (w0 + w1) * 4.0 + (w0 - w1).abs() * 6.0;
+            // Slightly prefer longer witness lines only among equally thin symmetric candidates.
+            let score = width_penalty + sym_penalty - (d0 + d1) * 0.01;
+            if best_pair.map_or(true, |(_, bs)| score < bs) {
+                best_pair = Some(((p0, p1), score));
+            }
+        }
     }
+    best_pair.map(|(pts, _)| pts)
 }
 
 fn collect_dimension_callout_evidence(entities: &[CadEntity], out: &mut Vec<ScaleEvidence>) {
@@ -507,6 +523,29 @@ pub fn parse_dimension_callout_meters(raw: &str) -> Vec<(f64, &'static str)> {
         (s.trim(), Some("m"))
     } else {
         (trimmed, None)
+    };
+
+    // Normalize decimal commas (e.g. "3,20" -> "3.20") when no dot is present
+    // and there are 1 or 2 fractional digits after a single comma.
+    let normalized_owned;
+    let num_part = if !num_part.contains('.') {
+        if let Some((int_p, frac_p)) = num_part.split_once(',') {
+            if !frac_p.contains(',')
+                && !int_p.is_empty()
+                && (1..=2).contains(&frac_p.len())
+                && int_p.chars().all(|c| c.is_ascii_digit())
+                && frac_p.chars().all(|c| c.is_ascii_digit())
+            {
+                normalized_owned = format!("{int_p}.{frac_p}");
+                normalized_owned.as_str()
+            } else {
+                num_part
+            }
+        } else {
+            num_part
+        }
+    } else {
+        num_part
     };
 
     if num_part.is_empty() || !num_part.chars().all(|c| c.is_ascii_digit() || c == '.') {
