@@ -469,6 +469,34 @@ pub enum CadEntity {
         color: ColorRgba,
         layer: Option<String>,
     },
+    Dimension {
+        id: String,
+        /// First measured feature endpoint (or baseline start when witness lines are absent).
+        p1: Point2,
+        /// Second measured feature endpoint (or baseline end when witness lines are absent).
+        p2: Point2,
+        /// Point on the drawn dimension baseline (its midpoint).
+        dim_line_point: Point2,
+        /// Drawn baseline length in PDF points.
+        drawn_length_pt: f64,
+        /// Written dimension callout string extracted from the sheet.
+        written_text: String,
+        /// Written text override (trimmed callout text if present).
+        written_override: Option<String>,
+        /// True when 45° slash ticks, arrowheads, or witness extension lines were matched at both ends.
+        has_ticks: bool,
+        layer: Option<String>,
+        style: StrokeStyle,
+    },
+    SpotElevation {
+        id: String,
+        position: Point2,
+        text: String,
+        /// Parsed elevation value in meters (e.g. `0.00` for `±0.00`, `3.20` for `+3.20`, `-1.50` for `-1.50`).
+        elevation_m: f64,
+        layer: Option<String>,
+        color: ColorRgba,
+    },
 }
 
 impl CadEntity {
@@ -480,7 +508,9 @@ impl CadEntity {
             | Self::Circle { layer, .. }
             | Self::CubicBezier { layer, .. }
             | Self::Hatch { layer, .. }
-            | Self::Text { layer, .. } => layer.as_deref(),
+            | Self::Text { layer, .. }
+            | Self::Dimension { layer, .. }
+            | Self::SpotElevation { layer, .. } => layer.as_deref(),
         }
     }
 
@@ -492,7 +522,9 @@ impl CadEntity {
             | Self::Circle { id, .. }
             | Self::CubicBezier { id, .. }
             | Self::Hatch { id, .. }
-            | Self::Text { id, .. } => id.as_str(),
+            | Self::Text { id, .. }
+            | Self::Dimension { id, .. }
+            | Self::SpotElevation { id, .. } => id.as_str(),
         }
     }
 }
@@ -560,6 +592,10 @@ pub struct ReconstructionStats {
     pub dash_segments_consumed: usize,
     pub reconstructed_arcs: usize,
     pub reconstructed_circles: usize,
+    #[serde(default)]
+    pub recognized_dimensions: usize,
+    #[serde(default)]
+    pub recognized_spot_elevations: usize,
 }
 
 /// Analysis result for a single PDF sheet (page).
@@ -882,6 +918,50 @@ impl AnalyzedSheet {
                         "rotation_rad": rotation_rad,
                     }),
                 ),
+                CadEntity::Dimension {
+                    p1,
+                    p2,
+                    dim_line_point,
+                    drawn_length_pt,
+                    written_text,
+                    written_override,
+                    has_ticks,
+                    ..
+                } => {
+                    let sp1 = [p1.x * m_per_pt, p1.y * m_per_pt];
+                    let sp2 = [p2.x * m_per_pt, p2.y * m_per_pt];
+                    let sd = [dim_line_point.x * m_per_pt, dim_line_point.y * m_per_pt];
+                    (
+                        "Dimension".to_string(),
+                        vec![sp1, sp2],
+                        serde_json::json!({
+                            "p1": sp1,
+                            "p2": sp2,
+                            "dim_line_point": sd,
+                            "drawn_value": drawn_length_pt * m_per_pt,
+                            "written_text": written_text,
+                            "written_override": written_override,
+                            "has_ticks": has_ticks,
+                        }),
+                    )
+                }
+                CadEntity::SpotElevation {
+                    position,
+                    text,
+                    elevation_m,
+                    ..
+                } => {
+                    let sp = [position.x * m_per_pt, position.y * m_per_pt];
+                    (
+                        "SpotElevation".to_string(),
+                        vec![sp],
+                        serde_json::json!({
+                            "position": sp,
+                            "text": text,
+                            "elevation_m": elevation_m,
+                        }),
+                    )
+                }
             };
 
             drafting.push(CanonicalDraftingRecord {

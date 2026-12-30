@@ -1124,3 +1124,871 @@ fn build_minimal_raw_pdf(content_ops: &[u8]) -> Vec<u8> {
     doc.save_to(&mut out).unwrap();
     out
 }
+
+// ---------------------------------------------------------------------------
+// Synthetic Helpers for Filter Chains, LZW, Predictors & Nested Forms
+// ---------------------------------------------------------------------------
+
+fn encode_ascii85(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        let chunk = &data[i..data.len().min(i + 4)];
+        if chunk.len() == 4 && chunk == [0, 0, 0, 0] {
+            out.push(b'z');
+            i += 4;
+            continue;
+        }
+        let mut buf = [0_u8; 4];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        let mut val = u32::from_be_bytes(buf);
+        let mut digits = [0_u8; 5];
+        for d in digits.iter_mut().rev() {
+            *d = b'!' + (val % 85) as u8;
+            val /= 85;
+        }
+        out.extend_from_slice(&digits[..chunk.len() + 1]);
+        i += chunk.len();
+    }
+    out.extend_from_slice(b"~>");
+    out
+}
+
+fn encode_flate_zlib(data: &[u8]) -> Vec<u8> {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+fn encode_lzw(data: &[u8], early_change: i64) -> Vec<u8> {
+    use std::collections::HashMap;
+    struct BitWriter {
+        bytes: Vec<u8>,
+        cur: u8,
+        bits_in_cur: u8,
+    }
+    impl BitWriter {
+        fn write(&mut self, val: u32, width: u32) {
+            for shift in (0..width).rev() {
+                let bit = ((val >> shift) & 1) as u8;
+                self.cur = (self.cur << 1) | bit;
+                self.bits_in_cur += 1;
+                if self.bits_in_cur == 8 {
+                    self.bytes.push(self.cur);
+                    self.cur = 0;
+                    self.bits_in_cur = 0;
+                }
+            }
+        }
+        fn finish(mut self) -> Vec<u8> {
+            if self.bits_in_cur > 0 {
+                self.bytes.push(self.cur << (8 - self.bits_in_cur));
+            }
+            self.bytes
+        }
+    }
+
+    let mut w = BitWriter {
+        bytes: Vec::new(),
+        cur: 0,
+        bits_in_cur: 0,
+    };
+    let mut dict: HashMap<Vec<u8>, u32> = (0..=255u32).map(|b| (vec![b as u8], b)).collect();
+    let mut next_code: u32 = 258;
+    let mut code_width: u32 = 9;
+    let early = early_change as u32;
+
+    w.write(256, code_width); // CLEAR
+    if !data.is_empty() {
+        let mut cur = vec![data[0]];
+        for &b in &data[1..] {
+            let mut cand = cur.clone();
+            cand.push(b);
+            if dict.contains_key(&cand) {
+                cur = cand;
+            } else {
+                w.write(dict[&cur], code_width);
+                if next_code < 4096 {
+                    dict.insert(cand, next_code);
+                    next_code += 1;
+                    let threshold = (1u32 << code_width).saturating_sub(early);
+                    if next_code >= threshold && code_width < 12 {
+                        code_width += 1;
+                    }
+                }
+                cur = vec![b];
+            }
+        }
+        w.write(dict[&cur], code_width);
+    }
+    w.write(257, code_width); // EOD
+    w.finish()
+}
+
+fn encode_png_predictor_up_rows(raw: &[u8], columns: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut prev = vec![0_u8; columns];
+    for row in raw.chunks(columns) {
+        out.push(2); // PNG filter 2 = Up
+        for (i, &b) in row.iter().enumerate() {
+            out.push(b.wrapping_sub(prev[i]));
+        }
+        prev[..row.len()].copy_from_slice(row);
+    }
+    out
+}
+
+#[test]
+fn decompresses_filter_chains_lzw_runlength_asciihex_and_predictors() {
+    use nimer_pdf_cad::reader::decompress_pdf_stream;
+
+    // 1. Chained /Filter [/ASCII85Decode /FlateDecode]
+    let payload = b"0.5 w 0 0 m 120 0 l S\n";
+    let chained_data = encode_ascii85(&encode_flate_zlib(payload));
+    let mut dict = Dictionary::new();
+    dict.set(
+        "Filter",
+        Object::Array(vec![
+            Object::Name(b"ASCII85Decode".to_vec()),
+            Object::Name(b"FlateDecode".to_vec()),
+        ]),
+    );
+    let stream = Stream::new(dict, chained_data);
+    assert_eq!(decompress_pdf_stream(&stream).unwrap(), payload);
+
+    // Also test full PDF page with chained [/ASCII85Decode /FlateDecode] content stream
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let mut c_dict = Dictionary::new();
+    c_dict.set(
+        "Filter",
+        Object::Array(vec![
+            Object::Name(b"ASCII85Decode".to_vec()),
+            Object::Name(b"FlateDecode".to_vec()),
+        ]),
+    );
+    let content_id = doc.add_object(Stream::new(
+        c_dict,
+        encode_ascii85(&encode_flate_zlib(payload)),
+    ));
+    let mut page = Dictionary::new();
+    page.set("Type", Object::Name(b"Page".to_vec()));
+    page.set("Parent", Object::Reference(pages_id));
+    page.set(
+        "MediaBox",
+        Object::Array(vec![
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Real(400.0),
+            Object::Real(300.0),
+        ]),
+    );
+    page.set("Contents", Object::Reference(content_id));
+    let page_id = doc.add_object(page);
+    let mut pages = Dictionary::new();
+    pages.set("Type", Object::Name(b"Pages".to_vec()));
+    pages.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+    pages.set("Count", Object::Integer(1));
+    doc.objects.insert(pages_id, Object::Dictionary(pages));
+    let mut catalog = Dictionary::new();
+    catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+    catalog.set("Pages", Object::Reference(pages_id));
+    let cat_id = doc.add_object(catalog);
+    doc.trailer.set("Root", Object::Reference(cat_id));
+    let mut pdf_buf = Vec::new();
+    doc.save_to(&mut pdf_buf).unwrap();
+    let analyzed = analyze_pdf_bytes(&pdf_buf, &AnalyzeOptions::default()).unwrap();
+    let has_120 = analyzed.pages[0].entities.iter().any(|e| match e {
+        CadEntity::Line { start, end, .. } => (start.distance_to(*end) - 120.0).abs() < 1e-3,
+        _ => false,
+    });
+    assert!(has_120, "chained A85+Fl page stream must yield 120 pt line");
+
+    // 2. PNG /Predictor 12 (Up row filter) with /Columns 4
+    let raw_rows: Vec<u8> = vec![
+        10, 20, 30, 40, // row 0
+        15, 25, 35, 50, // row 1
+        15, 10, 5, 250, // row 2 (wraps modulo 256)
+    ];
+    let png_up = encode_png_predictor_up_rows(&raw_rows, 4);
+    let mut p_parms = Dictionary::new();
+    p_parms.set("Predictor", Object::Integer(12));
+    p_parms.set("Columns", Object::Integer(4));
+    let mut p_dict = Dictionary::new();
+    p_dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+    p_dict.set("DecodeParms", Object::Dictionary(p_parms));
+    let p_stream = Stream::new(p_dict, encode_flate_zlib(&png_up));
+    assert_eq!(decompress_pdf_stream(&p_stream).unwrap(), raw_rows);
+
+    // 3. PNG /Predictor 15 exercising all 5 PNG row filters: 0=None, 1=Sub, 2=Up, 3=Average, 4=Paeth
+    let mut all_filters = Vec::new();
+    let cols = 4usize;
+    let r0 = [10u8, 20, 30, 40];
+    let r1 = [12u8, 25, 35, 45];
+    let r2 = [20u8, 30, 40, 50];
+    let r3 = [22u8, 36, 44, 58];
+    let r4 = [30u8, 40, 52, 70];
+    // Row 0: None (0)
+    all_filters.push(0);
+    all_filters.extend_from_slice(&r0);
+    // Row 1: Sub (1)
+    all_filters.push(1);
+    for i in 0..cols {
+        let left = if i > 0 { r1[i - 1] } else { 0 };
+        all_filters.push(r1[i].wrapping_sub(left));
+    }
+    // Row 2: Up (2)
+    all_filters.push(2);
+    for i in 0..cols {
+        all_filters.push(r2[i].wrapping_sub(r1[i]));
+    }
+    // Row 3: Average (3)
+    all_filters.push(3);
+    for i in 0..cols {
+        let left = if i > 0 { r3[i - 1] } else { 0 } as u16;
+        let up = r2[i] as u16;
+        all_filters.push(r3[i].wrapping_sub(((left + up) / 2) as u8));
+    }
+    // Row 4: Paeth (4)
+    let paeth = |a: u8, b: u8, c: u8| -> u8 {
+        let (ai, bi, ci) = (a as i32, b as i32, c as i32);
+        let p = ai + bi - ci;
+        let (pa, pb, pc) = ((p - ai).abs(), (p - bi).abs(), (p - ci).abs());
+        if pa <= pb && pa <= pc {
+            a
+        } else if pb <= pc {
+            b
+        } else {
+            c
+        }
+    };
+    all_filters.push(4);
+    for i in 0..cols {
+        let left = if i > 0 { r4[i - 1] } else { 0 };
+        let up = r3[i];
+        let ul = if i > 0 { r3[i - 1] } else { 0 };
+        all_filters.push(r4[i].wrapping_sub(paeth(left, up, ul)));
+    }
+    let mut p15_parms = Dictionary::new();
+    p15_parms.set("Predictor", Object::Integer(15));
+    p15_parms.set("Columns", Object::Integer(cols as i64));
+    let mut p15_dict = Dictionary::new();
+    p15_dict.set("Filter", Object::Name(b"Fl".to_vec()));
+    p15_dict.set("DecodeParms", Object::Dictionary(p15_parms));
+    let p15_stream = Stream::new(p15_dict, encode_flate_zlib(&all_filters));
+    let mut expected_p15 = Vec::new();
+    for r in [r0, r1, r2, r3, r4] {
+        expected_p15.extend_from_slice(&r);
+    }
+    assert_eq!(decompress_pdf_stream(&p15_stream).unwrap(), expected_p15);
+
+    // 4. TIFF /Predictor 2 horizontal differencing
+    let tiff_raw = vec![100u8, 105, 110, 102, 50, 60, 55, 80];
+    let mut tiff_enc = tiff_raw.clone();
+    for row in tiff_enc.chunks_mut(4) {
+        for i in (1..4).rev() {
+            row[i] = row[i].wrapping_sub(row[i - 1]);
+        }
+    }
+    let mut t_parms = Dictionary::new();
+    t_parms.set("Predictor", Object::Integer(2));
+    t_parms.set("Colors", Object::Integer(1));
+    t_parms.set("BitsPerComponent", Object::Integer(8));
+    t_parms.set("Columns", Object::Integer(4));
+    let mut t_dict = Dictionary::new();
+    t_dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+    t_dict.set("DecodeParms", Object::Dictionary(t_parms));
+    let t_stream = Stream::new(t_dict, encode_flate_zlib(&tiff_enc));
+    assert_eq!(decompress_pdf_stream(&t_stream).unwrap(), tiff_raw);
+
+    // 5. /LZWDecode with both /EarlyChange 1 (default) and /EarlyChange 0 (including KwKwK repeat!)
+    let lzw_payload = b"ABABABABABABABAB0.5 w 10 10 m 90 10 l S\n";
+    for early in [1_i64, 0_i64] {
+        let mut lzw_parms = Dictionary::new();
+        lzw_parms.set("EarlyChange", Object::Integer(early));
+        let mut lzw_dict = Dictionary::new();
+        lzw_dict.set("Filter", Object::Name(b"LZWDecode".to_vec()));
+        lzw_dict.set("DecodeParms", Object::Dictionary(lzw_parms));
+        let lzw_stream = Stream::new(lzw_dict, encode_lzw(lzw_payload, early));
+        assert_eq!(
+            decompress_pdf_stream(&lzw_stream).unwrap(),
+            lzw_payload,
+            "LZWDecode failed for EarlyChange={early}"
+        );
+    }
+
+    // 6. /ASCIIHexDecode and /RunLengthDecode
+    let mut ahx_dict = Dictionary::new();
+    ahx_dict.set("Filter", Object::Name(b"AHx".to_vec()));
+    let ahx_stream = Stream::new(ahx_dict, b"48 65 6C 6C 6F 5>".to_vec());
+    assert_eq!(decompress_pdf_stream(&ahx_stream).unwrap(), b"HelloP");
+
+    let mut rl_dict = Dictionary::new();
+    rl_dict.set("Filter", Object::Name(b"RL".to_vec()));
+    // Copy 3 bytes ('A','B','C'), repeat 'X' 4 times (257 - 253 = 4), EOD (128)
+    let rl_stream = Stream::new(rl_dict, vec![2, b'A', b'B', b'C', 253, b'X', 128]);
+    assert_eq!(decompress_pdf_stream(&rl_stream).unwrap(), b"ABCXXXX");
+}
+
+#[test]
+fn xref_and_objstm_with_png_predictor_12_and_raised_limits() {
+    use nimer_pdf_cad::reader::parse_tounicode_cmap;
+
+    // 1. Verify `beginbfrange` accepts > 4096 entries (cap raised to 65536).
+    let cmap_src = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap
+1 begincodespacerange <0000> <FFFF> endcodespacerange
+1 beginbfrange
+<0000> <176F> <0041>
+endbfrange
+endcmap end end";
+    let (cmap, is_two_byte) = parse_tounicode_cmap(cmap_src);
+    assert!(is_two_byte);
+    assert_eq!(cmap.len(), 6000, "beginbfrange must decode 6000 entries");
+    assert_eq!(
+        cmap.get(&0x176F).map(String::as_str),
+        Some(
+            char::from_u32(0x0041 + 0x176F)
+                .unwrap()
+                .to_string()
+                .as_str()
+        )
+    );
+
+    // 2. Build a PDF 1.5+ file with `/ObjStm` and `/XRef` compressed with FlateDecode + PNG `/Predictor 12`
+    //    and indirect reference nesting depth 20 (exceeding the old cap of 8).
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let content_id = doc.add_object(Stream::new(
+        Dictionary::new(),
+        b"0.5 w 0 0 m 75 0 l S\n".to_vec(),
+    ));
+    let mut page = Dictionary::new();
+    page.set("Type", Object::Name(b"Page".to_vec()));
+    page.set("Parent", Object::Reference(pages_id));
+    page.set(
+        "MediaBox",
+        Object::Array(vec![
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Real(400.0),
+            Object::Real(300.0),
+        ]),
+    );
+    // Deep indirect reference chain of depth 20 for Resources -> empty dict
+    let mut target_id = doc.add_object(Object::Dictionary(Dictionary::new()));
+    for _ in 0..20 {
+        target_id = doc.add_object(Object::Reference(target_id));
+    }
+    page.set("Resources", Object::Reference(target_id));
+    page.set("Contents", Object::Reference(content_id));
+    let page_id = doc.add_object(page);
+    let mut pages = Dictionary::new();
+    pages.set("Type", Object::Name(b"Pages".to_vec()));
+    pages.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+    pages.set("Count", Object::Integer(1));
+    doc.objects.insert(pages_id, Object::Dictionary(pages));
+    let mut catalog = Dictionary::new();
+    catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+    catalog.set("Pages", Object::Reference(pages_id));
+    let cat_id = doc.add_object(catalog);
+    doc.trailer.set("Root", Object::Reference(cat_id));
+
+    let mut pdf_buf = Vec::new();
+    doc.save_to(&mut pdf_buf).unwrap();
+
+    // Verify depth-20 indirect reference chain resolves cleanly (exceeding the old cap of 8).
+    let analyzed = analyze_pdf_bytes(&pdf_buf, &AnalyzeOptions::default()).unwrap();
+    let has_75 = analyzed.pages[0].entities.iter().any(|e| match e {
+        CadEntity::Line { start, end, .. } => (start.distance_to(*end) - 75.0).abs() < 1e-3,
+        _ => false,
+    });
+    assert!(has_75, "PDF with depth-20 indirect ref must load cleanly");
+
+    // Verify standalone raw PDF 1.5 with BOTH a Flate-compressed `/ObjStm` (storing objects 1, 2, 3)
+    // AND a PNG `/Predictor 12` `/XRef` stream pointing into it!
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"%PDF-1.5\n%\xE2\xE3\xCF\xD3\n");
+
+    let o1 = b"<< /Type /Catalog /Pages 2 0 R >> ";
+    let o2 = b"<< /Type /Pages /Kids [3 0 R] /Count 1 >> ";
+    let o3 = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R >>";
+    let header = format!("1 0 2 {} 3 {} ", o1.len(), o1.len() + o2.len());
+    let first_off = header.len();
+    let mut objstm_plain = header.into_bytes();
+    objstm_plain.extend_from_slice(o1);
+    objstm_plain.extend_from_slice(o2);
+    objstm_plain.extend_from_slice(o3);
+    let objstm_enc = encode_flate_zlib(&objstm_plain);
+
+    let c_bytes = b"0.5 w 0 0 m 55 0 l S\n";
+    let off4 = raw.len();
+    raw.extend_from_slice(format!("4 0 obj\n<< /Length {} >>\nstream\n", c_bytes.len()).as_bytes());
+    raw.extend_from_slice(c_bytes);
+    raw.extend_from_slice(b"\nendstream\nendobj\n");
+
+    let off5 = raw.len();
+    raw.extend_from_slice(
+        format!(
+            "5 0 obj\n<< /Type /ObjStm /N 3 /First {first_off} /Filter /FlateDecode /Length {} >>\nstream\n",
+            objstm_enc.len()
+        )
+        .as_bytes(),
+    );
+    raw.extend_from_slice(&objstm_enc);
+    raw.extend_from_slice(b"\nendstream\nendobj\n");
+
+    let xref_off = raw.len();
+    // W = [1, 4, 2] => 7 bytes per row
+    let mut xref_rows = Vec::new();
+    let push_entry = |buf: &mut Vec<u8>, t: u8, f2: u32, f3: u16| {
+        buf.push(t);
+        buf.extend_from_slice(&f2.to_be_bytes());
+        buf.extend_from_slice(&f3.to_be_bytes());
+    };
+    push_entry(&mut xref_rows, 0, 0, 65535); // obj 0: free
+    push_entry(&mut xref_rows, 2, 5, 0); // obj 1: inside ObjStm 5 index 0
+    push_entry(&mut xref_rows, 2, 5, 1); // obj 2: inside ObjStm 5 index 1
+    push_entry(&mut xref_rows, 2, 5, 2); // obj 3: inside ObjStm 5 index 2
+    push_entry(&mut xref_rows, 1, off4 as u32, 0); // obj 4: content stream
+    push_entry(&mut xref_rows, 1, off5 as u32, 0); // obj 5: ObjStm
+    push_entry(&mut xref_rows, 1, xref_off as u32, 0); // obj 6: XRef
+
+    let xref_enc = encode_flate_zlib(&encode_png_predictor_up_rows(&xref_rows, 7));
+    raw.extend_from_slice(
+        format!(
+            "6 0 obj\n<< /Type /XRef /Size 7 /Root 1 0 R /W [1 4 2] /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 7 >> /Length {} >>\nstream\n",
+            xref_enc.len()
+        )
+        .as_bytes(),
+    );
+    raw.extend_from_slice(&xref_enc);
+    raw.extend_from_slice(
+        format!("\nendstream\nendobj\nstartxref\n{xref_off}\n%%EOF\n").as_bytes(),
+    );
+
+    let analyzed_p12 = analyze_pdf_bytes(&raw, &AnalyzeOptions::default()).unwrap();
+    let has_55 = analyzed_p12.pages[0].entities.iter().any(|e| match e {
+        CadEntity::Line { start, end, .. } => (start.distance_to(*end) - 55.0).abs() < 1e-3,
+        _ => false,
+    });
+    assert!(
+        has_55,
+        "ObjStm + XRef stream with PNG Predictor 12 must parse cleanly"
+    );
+}
+
+#[test]
+fn nested_form_xobject_matrix_stacking_and_cycle_safety() {
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+
+    // Inner Form XObject: draws a 20 pt line from (0,0) to (20,0) AND attempts to invoke outer (cycle!)
+    let outer_id = doc.new_object_id();
+    let mut inner_xobj_res = Dictionary::new();
+    inner_xobj_res.set("LoopBack", Object::Reference(outer_id));
+    let mut inner_res = Dictionary::new();
+    inner_res.set("XObject", Object::Dictionary(inner_xobj_res));
+
+    let mut inner_dict = Dictionary::new();
+    inner_dict.set("Type", Object::Name(b"XObject".to_vec()));
+    inner_dict.set("Subtype", Object::Name(b"Form".to_vec()));
+    inner_dict.set(
+        "BBox",
+        Object::Array(vec![
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Integer(100),
+            Object::Integer(100),
+        ]),
+    );
+    // Scale 3x and translate (+10, +20) inside outer's space
+    inner_dict.set(
+        "Matrix",
+        Object::Array(vec![
+            Object::Real(3.0),
+            Object::Real(0.0),
+            Object::Real(0.0),
+            Object::Real(3.0),
+            Object::Real(10.0),
+            Object::Real(20.0),
+        ]),
+    );
+    inner_dict.set("Resources", Object::Dictionary(inner_res));
+    let inner_id = doc.add_object(Stream::new(
+        inner_dict,
+        b"0.5 w 0 0 m 20 0 l S /LoopBack Do\n".to_vec(),
+    ));
+
+    // Outer Form XObject: scale 2x and translate (+100, +50), calls /Inner
+    let mut outer_xobj_res = Dictionary::new();
+    outer_xobj_res.set("Inner", Object::Reference(inner_id));
+    let mut outer_res = Dictionary::new();
+    outer_res.set("XObject", Object::Dictionary(outer_xobj_res));
+
+    let mut outer_dict = Dictionary::new();
+    outer_dict.set("Type", Object::Name(b"XObject".to_vec()));
+    outer_dict.set("Subtype", Object::Name(b"Form".to_vec()));
+    outer_dict.set(
+        "BBox",
+        Object::Array(vec![
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Integer(500),
+            Object::Integer(500),
+        ]),
+    );
+    outer_dict.set(
+        "Matrix",
+        Object::Array(vec![
+            Object::Real(2.0),
+            Object::Real(0.0),
+            Object::Real(0.0),
+            Object::Real(2.0),
+            Object::Real(100.0),
+            Object::Real(50.0),
+        ]),
+    );
+    outer_dict.set("Resources", Object::Dictionary(outer_res));
+    doc.objects.insert(
+        outer_id,
+        Object::Stream(Stream::new(outer_dict, b"/Inner Do\n".to_vec())),
+    );
+
+    let mut page_xobj_res = Dictionary::new();
+    page_xobj_res.set("Outer", Object::Reference(outer_id));
+    let mut page_res = Dictionary::new();
+    page_res.set("XObject", Object::Dictionary(page_xobj_res));
+
+    let content_id = doc.add_object(Stream::new(Dictionary::new(), b"/Outer Do\n".to_vec()));
+    let mut page = Dictionary::new();
+    page.set("Type", Object::Name(b"Page".to_vec()));
+    page.set("Parent", Object::Reference(pages_id));
+    page.set(
+        "MediaBox",
+        Object::Array(vec![
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Real(600.0),
+            Object::Real(400.0),
+        ]),
+    );
+    page.set("Resources", Object::Dictionary(page_res));
+    page.set("Contents", Object::Reference(content_id));
+    let page_id = doc.add_object(page);
+    let mut pages = Dictionary::new();
+    pages.set("Type", Object::Name(b"Pages".to_vec()));
+    pages.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+    pages.set("Count", Object::Integer(1));
+    doc.objects.insert(pages_id, Object::Dictionary(pages));
+    let mut catalog = Dictionary::new();
+    catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+    catalog.set("Pages", Object::Reference(pages_id));
+    let cat_id = doc.add_object(catalog);
+    doc.trailer.set("Root", Object::Reference(cat_id));
+
+    let mut buf = Vec::new();
+    doc.save_to(&mut buf).unwrap();
+
+    let analyzed = analyze_pdf_bytes(&buf, &AnalyzeOptions::default()).unwrap();
+    // Circular reference warning must be recorded without infinite recursion.
+    assert!(
+        analyzed
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("Circular Form XObject")),
+        "expected cycle warning, got {:?}",
+        analyzed.report.warnings
+    );
+
+    // Effective CTM: outer(2x, +100,+50) * inner(3x, +10,+20) => scale 6x, translate (120, 90).
+    // Line (0,0)->(20,0) becomes (120,90)->(240,90) with length 120 pt and stroke width 0.5*6 = 3.0 pt.
+    let line = analyzed.pages[0]
+        .entities
+        .iter()
+        .find_map(|e| match e {
+            CadEntity::Line {
+                start, end, style, ..
+            } => Some((*start, *end, style.line_width_pt)),
+            _ => None,
+        })
+        .expect("must extract nested Form XObject line");
+    assert!(line.0.distance_to(Point2::new(120.0, 90.0)) < 1e-3);
+    assert!(line.1.distance_to(Point2::new(240.0, 90.0)) < 1e-3);
+    assert!((line.2 - 3.0).abs() < 1e-3);
+}
+
+#[test]
+fn hebrew_split_glyph_coalescing_bidi_and_symbol_stroke_table() {
+    // 1. Verify NONE of the required architectural/Hebrew symbols emit the fallback box glyph!
+    let mut fb =
+        nimer_pdf_cad::font::PdfFontBuilder::new(PlotFontSource::BuiltinArchitecturalVector)
+            .unwrap();
+    let mut tmp_doc = Document::with_version("1.7");
+    let required_symbols = [
+        '±', '°', '²', '³', '₪', '⌀', 'Ø', '×', '–', '—', '׳', '״', '[', ']', '{', '}',
+    ];
+    let fallback_box_str =
+        "68 w\n1 J\n1 j\n100 60 m\n440 60 l\n440 680 l\n100 680 l\n100 60 l\nS\n";
+    let mut ops_check = String::new();
+    for ch in required_symbols {
+        ops_check.push_str(&fb.encode_logical_text_ops(&ch.to_string(), 10.0));
+    }
+    let font_res = fb.embed_into_document(&mut tmp_doc);
+    let f1_id = font_res.get(b"F1").unwrap().as_reference().unwrap();
+    let f1_dict = tmp_doc.get_object(f1_id).unwrap().as_dict().unwrap();
+    let cp_id = f1_dict.get(b"CharProcs").unwrap().as_reference().unwrap();
+    let cp_dict = tmp_doc.get_object(cp_id).unwrap().as_dict().unwrap();
+    for (idx, ch) in required_symbols.iter().enumerate() {
+        let gname = format!("g{:02X}", idx + 1);
+        let sid = cp_dict
+            .get(gname.as_bytes())
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let stream = tmp_doc.get_object(sid).unwrap().as_stream().unwrap();
+        let text = String::from_utf8_lossy(&stream.content);
+        assert!(
+            !text.contains(fallback_box_str),
+            "symbol '{ch}' (U+{:04X}) must not emit fallback box glyph!",
+            *ch as u32
+        );
+    }
+
+    // 2. Verify BiDi ordering keeps signed spot elevations & ratios strictly LTR inside Hebrew text!
+    for (logical, expected_visual) in [
+        ("מפלס ±0.00", "±0.00 סלפמ"),
+        ("מפלס +3.20", "+3.20 סלפמ"),
+        ("מפלס -1.50", "-1.50 סלפמ"),
+        ("קנ״מ 1:50", "1:50 מ״נק"),
+    ] {
+        let vis: String = nimer_pdf_cad::layout_bidi_visual_order(logical)
+            .into_iter()
+            .map(|(_, c)| c)
+            .collect();
+        assert_eq!(vis, expected_visual, "BiDi visual mismatch for {logical}");
+        assert_eq!(nimer_pdf_cad::visual_to_logical_rtl(&vis), logical);
+    }
+
+    // 3. Test split-glyph Hebrew coalescing in BOTH visual LTR AND RTL advancement!
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let cmap = b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap
+1 begincodespacerange <01> <20> endcodespacerange
+13 beginbfchar
+<01> <05DE>
+<02> <05E4>
+<03> <05DC>
+<04> <05E1>
+<05> <00B1>
+<06> <0030>
+<07> <002E>
+<08> <002B>
+<09> <0033>
+<0A> <0032>
+<0B> <002D>
+<0C> <0031>
+<0D> <0035>
+endbfchar endcmap end end";
+    let cmap_id = doc.add_object(Stream::new(Dictionary::new(), cmap.to_vec()));
+    let mut fd = Dictionary::new();
+    fd.set("Type", Object::Name(b"Font".to_vec()));
+    fd.set("Subtype", Object::Name(b"Type1".to_vec()));
+    fd.set("BaseFont", Object::Name(b"SplitHeb".to_vec()));
+    fd.set("ToUnicode", Object::Reference(cmap_id));
+    let fid = doc.add_object(fd);
+    let mut fonts = Dictionary::new();
+    fonts.set("F1", Object::Reference(fid));
+    let mut res = Dictionary::new();
+    res.set("Font", Object::Dictionary(fonts));
+
+    // Line 1 (y=200): visual LTR single-glyph runs for "±0.00 סלפמ" -> "מפלס ±0.00"
+    //   '±' x=50, '0' x=55.5, '.' x=61, '0' x=66.5, '0' x=72, (gap > 1.8), 'ס' x=82, 'ל' x=87.5, 'פ' x=93, 'מ' x=98.5
+    // Line 2 (y=150): RTL-advancing single-glyph runs for "מפלס" + "+3.20":
+    //   'מ' x=120, 'פ' x=114.5, 'ל' x=109, 'ס' x=103.5, then '+' x=70, '3' x=75.5, '.' x=81, '2' x=86.5, '0' x=92
+    let ops = "\
+BT /F1 10 Tf 1 0 0 1 50 200 Tm <05> Tj ET\n\
+BT /F1 10 Tf 1 0 0 1 55.5 200 Tm <06> Tj ET\n\
+BT /F1 10 Tf 1 0 0 1 61 200 Tm <07> Tj ET\n\
+BT /F1 10 Tf 1 0 0 1 66.5 200 Tm <06> Tj ET\n\
+BT /F1 10 Tf 1 0 0 1 72 200 Tm <06> Tj ET\n\
+BT /F1 10 Tf 1 0 0 1 82 200 Tm <04> Tj ET\n\
+BT /F1 10 Tf 1 0 0 1 87.5 200 Tm <03> Tj ET\n\
+BT /F1 10 Tf 1 0 0 1 93 200 Tm <02> Tj ET\n\
+BT /F1 10 Tf 1 0 0 1 98.5 200 Tm <01> Tj ET\n\
+BT /F1 10 Tf 1 0 0 1 120 150 Tm <01> Tj ET\n\
+BT /F1 10 Tf 1 0 0 1 114.5 150 Tm <02> Tj ET\n\
+BT /F1 10 Tf 1 0 0 1 109 150 Tm <03> Tj ET\n\
+BT /F1 10 Tf 1 0 0 1 103.5 150 Tm <04> Tj ET\n\
+BT /F1 10 Tf 1 0 0 1 70 150 Tm <08> Tj ET\n\
+BT /F1 10 Tf 1 0 0 1 75.5 150 Tm <09> Tj ET\n\
+BT /F1 10 Tf 1 0 0 1 81 150 Tm <07> Tj ET\n\
+BT /F1 10 Tf 1 0 0 1 86.5 150 Tm <0A> Tj ET\n\
+BT /F1 10 Tf 1 0 0 1 92 150 Tm <06> Tj ET\n\
+BT /F1 10 Tf 1 0 0 1 50 100 Tm <0B0C070D06> Tj ET\n";
+    let cid = doc.add_object(Stream::new(Dictionary::new(), ops.as_bytes().to_vec()));
+    let mut page = Dictionary::new();
+    page.set("Type", Object::Name(b"Page".to_vec()));
+    page.set("Parent", Object::Reference(pages_id));
+    page.set(
+        "MediaBox",
+        Object::Array(vec![
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Real(400.0),
+            Object::Real(300.0),
+        ]),
+    );
+    page.set("Resources", Object::Dictionary(res));
+    page.set("Contents", Object::Reference(cid));
+    let pid = doc.add_object(page);
+    let mut pages = Dictionary::new();
+    pages.set("Type", Object::Name(b"Pages".to_vec()));
+    pages.set("Kids", Object::Array(vec![Object::Reference(pid)]));
+    pages.set("Count", Object::Integer(1));
+    doc.objects.insert(pages_id, Object::Dictionary(pages));
+    let mut cat = Dictionary::new();
+    cat.set("Type", Object::Name(b"Catalog".to_vec()));
+    cat.set("Pages", Object::Reference(pages_id));
+    let cat_id = doc.add_object(cat);
+    doc.trailer.set("Root", Object::Reference(cat_id));
+    let mut buf = Vec::new();
+    doc.save_to(&mut buf).unwrap();
+
+    let analyzed = analyze_pdf_bytes(&buf, &AnalyzeOptions::default()).unwrap();
+    let texts: Vec<&str> = analyzed.pages[0]
+        .entities
+        .iter()
+        .filter_map(|e| match e {
+            CadEntity::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.contains(&"מפלס ±0.00"), "texts: {texts:?}");
+    assert!(texts.contains(&"מפלס +3.20"), "texts: {texts:?}");
+    assert!(texts.contains(&"-1.50"), "texts: {texts:?}");
+
+    // Spot elevations emitted into BOTH sheet entities AND canonical output!
+    let elevs: Vec<f64> = analyzed.pages[0]
+        .entities
+        .iter()
+        .filter_map(|e| match e {
+            CadEntity::SpotElevation { elevation_m, .. } => Some(*elevation_m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(elevs.len(), 3, "expected 3 spot elevations, got {elevs:?}");
+    assert!(elevs.iter().any(|&v| v.abs() < 1e-6));
+    assert!(elevs.iter().any(|&v| (v - 3.20).abs() < 1e-6));
+    assert!(elevs.iter().any(|&v| (v + 1.50).abs() < 1e-6));
+}
+
+#[test]
+fn emits_structured_dimension_and_spot_elevation_records_in_canonical_output() {
+    let spec = PlotSheetSpec {
+        sheet_size: SheetSize::A3,
+        orientation: SheetOrientation::Landscape,
+        model_units: ModelUnits::Meters,
+        default_scale_denominator: 50.0,
+        layers: vec![
+            PlotLayerSpec::simple("A-WALL", 4, 0.50),
+            PlotLayerSpec::simple("A-ANNO-DIMS", 1, 0.18),
+        ],
+        entities: vec![
+            PlotEntity::Line {
+                start: Point2::new(0.0, 0.0),
+                end: Point2::new(4.0, 0.0),
+                layer: "A-WALL".to_string(),
+                style: EntityPlotStyle::default(),
+                explode_dashes: false,
+            },
+            PlotEntity::DimensionLinear {
+                p1: Point2::new(0.0, 0.0),
+                p2: Point2::new(4.0, 0.0),
+                offset: -0.60,
+                text_override: Some("400".to_string()),
+                layer: "A-ANNO-DIMS".to_string(),
+                style: EntityPlotStyle::default(),
+            },
+            PlotEntity::Text {
+                text: "±0.00".to_string(),
+                position: Point2::new(2.0, 1.0),
+                height_mm: 2.5,
+                rotation_deg: 0.0,
+                align: TextAlign::Center,
+                layer: "A-ANNO-DIMS".to_string(),
+                style: EntityPlotStyle::default(),
+            },
+            PlotEntity::Text {
+                text: "+3.20".to_string(),
+                position: Point2::new(2.0, 1.6),
+                height_mm: 2.5,
+                rotation_deg: 0.0,
+                align: TextAlign::Center,
+                layer: "A-ANNO-DIMS".to_string(),
+                style: EntityPlotStyle::default(),
+            },
+        ],
+        ..PlotSheetSpec::default()
+    };
+
+    let (pdf_bytes, _) = plot_sheet_pdf(&spec).unwrap();
+    let analyzed = analyze_pdf_bytes(&pdf_bytes, &AnalyzeOptions::default()).unwrap();
+    let sheet = &analyzed.pages[0];
+
+    assert_eq!(sheet.stats.recognized_dimensions, 1);
+    assert_eq!(sheet.stats.recognized_spot_elevations, 2);
+
+    let dim = sheet
+        .entities
+        .iter()
+        .find_map(|e| match e {
+            CadEntity::Dimension {
+                p1,
+                p2,
+                dim_line_point,
+                drawn_length_pt,
+                written_override,
+                has_ticks,
+                ..
+            } => Some((
+                *p1,
+                *p2,
+                *dim_line_point,
+                *drawn_length_pt,
+                written_override.clone(),
+                *has_ticks,
+            )),
+            _ => None,
+        })
+        .expect("must emit structured Dimension entity");
+    assert!(dim.5, "DimensionLinear must match 45-deg ticks");
+    assert_eq!(dim.4.as_deref(), Some("400"));
+    assert!((dim.3 * M_PER_PT * 50.0 - 4.00).abs() < 0.01);
+    assert!(dim.0.distance_to(dim.1) * M_PER_PT * 50.0 > 3.9);
+
+    let env = sheet.to_canonical_envelope(analyzed.report.clone(), Some(50));
+    let can_dim = env
+        .drafting
+        .iter()
+        .find(|d| d.entity_type == "Dimension")
+        .expect("CanonicalDocumentEnvelope must include Dimension record");
+    assert!((can_dim.geometry["drawn_value"].as_f64().unwrap() - 4.00).abs() < 0.01);
+    assert_eq!(can_dim.geometry["written_override"], "400");
+    assert!(can_dim.geometry["p1"].is_array());
+    assert!(can_dim.geometry["p2"].is_array());
+    assert!(can_dim.geometry["dim_line_point"].is_array());
+
+    let can_elevs: Vec<f64> = env
+        .drafting
+        .iter()
+        .filter(|d| d.entity_type == "SpotElevation")
+        .map(|d| d.geometry["elevation_m"].as_f64().unwrap())
+        .collect();
+    assert_eq!(can_elevs.len(), 2);
+    assert!(can_elevs.iter().any(|&v| v.abs() < 1e-6));
+    assert!(can_elevs.iter().any(|&v| (v - 3.20).abs() < 1e-6));
+}

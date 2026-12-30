@@ -46,7 +46,10 @@ pub use plotter::{
 };
 pub use reader::{analyze_pdf_bytes, AnalyzeOptions};
 pub use recognize::RecognizeConfig;
-pub use scale::{calibrate_sheet_scale, STANDARD_ARCHITECTURAL_SCALES};
+pub use scale::{
+    calibrate_sheet_scale, parse_dimension_callout_meters, parse_spot_elevation_m,
+    STANDARD_ARCHITECTURAL_SCALES,
+};
 pub use types::{
     mm_to_pt, pt_to_mm, AnalyzedPdf, AnalyzedSheet, ArcSourceKind, BBox2, CadEntity,
     CanonicalDocumentEnvelope, ColorRgba, FileReport, LineCap, LineJoin, Matrix2d, PdfCadError,

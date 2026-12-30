@@ -183,20 +183,32 @@ fn s_slice(chars: &[char], start: usize, end: usize) -> String {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
-struct LineCandidate {
-    p0: Point2,
-    p1: Point2,
-    mid: Point2,
-    len_pt: f64,
-    angle_mod_pi: f64,
-    ux: f64,
-    uy: f64,
+pub(crate) struct DimLineCandidate {
+    pub p0: Point2,
+    pub p1: Point2,
+    pub mid: Point2,
+    pub len_pt: f64,
+    pub angle_mod_pi: f64,
+    pub ux: f64,
+    pub uy: f64,
+    pub entity_index: usize,
 }
 
-fn collect_dimension_callout_evidence(entities: &[CadEntity], out: &mut Vec<ScaleEvidence>) {
-    let lines: Vec<LineCandidate> = entities
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MatchedDimension {
+    pub p1: Point2,
+    pub p2: Point2,
+    pub dim_line_point: Point2,
+    pub drawn_length_pt: f64,
+    pub has_ticks: bool,
+    pub line_entity_index: usize,
+}
+
+pub(crate) fn collect_dim_line_candidates(entities: &[CadEntity]) -> Vec<DimLineCandidate> {
+    entities
         .iter()
-        .filter_map(|e| match e {
+        .enumerate()
+        .filter_map(|(idx, e)| match e {
             CadEntity::Line {
                 start,
                 end,
@@ -213,7 +225,7 @@ fn collect_dimension_callout_evidence(entities: &[CadEntity], out: &mut Vec<Scal
                     dx = -dx;
                     dy = -dy;
                 }
-                Some(LineCandidate {
+                Some(DimLineCandidate {
                     p0: *start,
                     p1: *end,
                     mid: start.midpoint(*end),
@@ -221,12 +233,114 @@ fn collect_dimension_callout_evidence(entities: &[CadEntity], out: &mut Vec<Scal
                     angle_mod_pi: dy.atan2(dx).rem_euclid(PI),
                     ux: dx,
                     uy: dy,
+                    entity_index: idx,
                 })
             }
             _ => None,
         })
-        .collect();
+        .collect()
+}
 
+pub(crate) fn match_dimension_line_for_text(
+    text_pos: Point2,
+    width_pt: f64,
+    font_size_pt: f64,
+    rotation_rad: f64,
+    lines: &[DimLineCandidate],
+    entities: &[CadEntity],
+) -> Option<MatchedDimension> {
+    let text_center = Point2::new(
+        text_pos.x + 0.5 * width_pt * rotation_rad.cos(),
+        text_pos.y + 0.5 * width_pt * rotation_rad.sin(),
+    );
+    let text_angle = rotation_rad.rem_euclid(PI);
+
+    let mut best_line: Option<(&DimLineCandidate, bool, f64)> = None;
+    for ln in lines {
+        let d_ang = {
+            let d = (ln.angle_mod_pi - text_angle).abs().rem_euclid(PI);
+            d.min(PI - d)
+        };
+        if d_ang > 0.12 {
+            continue;
+        }
+        let perp =
+            ((text_center.x - ln.mid.x) * (-ln.uy) + (text_center.y - ln.mid.y) * ln.ux).abs();
+        let along = ((text_center.x - ln.mid.x) * ln.ux + (text_center.y - ln.mid.y) * ln.uy).abs();
+
+        let max_perp = (font_size_pt * 3.2).max(24.0);
+        if perp <= max_perp && along <= ln.len_pt * 0.35 {
+            let has_ticks = has_dimension_ticks(ln, entities);
+            let score = perp + along * 0.5 - if has_ticks { 15.0 } else { 0.0 };
+            if best_line.map_or(true, |(_, _, best_s)| score < best_s) {
+                best_line = Some((ln, has_ticks, score));
+            }
+        }
+    }
+
+    let (ln, has_ticks, _) = best_line?;
+    let (wp1, wp2) = find_witness_endpoints(ln, entities).unwrap_or((ln.p0, ln.p1));
+    Some(MatchedDimension {
+        p1: wp1,
+        p2: wp2,
+        dim_line_point: ln.mid,
+        drawn_length_pt: ln.len_pt,
+        has_ticks,
+        line_entity_index: ln.entity_index,
+    })
+}
+
+fn find_witness_endpoints(
+    ln: &DimLineCandidate,
+    entities: &[CadEntity],
+) -> Option<(Point2, Point2)> {
+    let mut best_p0: Option<(Point2, f64)> = None;
+    let mut best_p1: Option<(Point2, f64)> = None;
+    let nx = -ln.uy;
+    let ny = ln.ux;
+
+    for (idx, ent) in entities.iter().enumerate() {
+        if idx == ln.entity_index {
+            continue;
+        }
+        if let CadEntity::Line { start, end, .. } = ent {
+            let len = start.distance_to(*end);
+            if !(3.0..=240.0).contains(&len) {
+                continue;
+            }
+            let dx = (end.x - start.x) / len;
+            let dy = (end.y - start.y) / len;
+            // Witness extension lines are roughly perpendicular to the dimension baseline.
+            let dot = (dx * ln.ux + dy * ln.uy).abs();
+            if dot > 0.25 {
+                continue;
+            }
+            for (end_pt, best) in [(ln.p0, &mut best_p0), (ln.p1, &mut best_p1)] {
+                if point_to_segment_dist(end_pt, *start, *end) <= 2.5 {
+                    // Pick the endpoint of the witness line farther from the dimension line.
+                    let d_start = ((start.x - end_pt.x) * nx + (start.y - end_pt.y) * ny).abs();
+                    let d_end = ((end.x - end_pt.x) * nx + (end.y - end_pt.y) * ny).abs();
+                    let (far_pt, far_dist) = if d_start >= d_end {
+                        (*start, d_start)
+                    } else {
+                        (*end, d_end)
+                    };
+                    if far_dist >= 3.0 && best.map_or(true, |(_, bd)| far_dist > bd) {
+                        *best = Some((far_pt, far_dist));
+                    }
+                }
+            }
+        }
+    }
+
+    match (best_p0, best_p1) {
+        (Some((p0, _)), Some((p1, _))) => Some((p0, p1)),
+        _ => None,
+    }
+}
+
+fn collect_dimension_callout_evidence(entities: &[CadEntity], out: &mut Vec<ScaleEvidence>) {
+    let lines = collect_dim_line_candidates(entities);
     if lines.is_empty() {
         return;
     }
@@ -249,47 +363,21 @@ fn collect_dimension_callout_evidence(entities: &[CadEntity], out: &mut Vec<Scal
             continue;
         }
 
-        // Approximate visual center of the text span along its baseline
-        let text_center = Point2::new(
-            position.x + 0.5 * width_pt * rotation_rad.cos(),
-            position.y + 0.5 * width_pt * rotation_rad.sin(),
-        );
-        let text_angle = rotation_rad.rem_euclid(PI);
-
-        // Find the closest parallel vector line segment whose midpoint aligns with `text_center`
-        // and optionally has extension ticks at its endpoints!
-        let mut best_line: Option<(&LineCandidate, bool, f64)> = None;
-        for ln in &lines {
-            let d_ang = {
-                let d = (ln.angle_mod_pi - text_angle).abs().rem_euclid(PI);
-                d.min(PI - d)
-            };
-            if d_ang > 0.12 {
-                continue;
-            }
-            let perp =
-                ((text_center.x - ln.mid.x) * (-ln.uy) + (text_center.y - ln.mid.y) * ln.ux).abs();
-            let along =
-                ((text_center.x - ln.mid.x) * ln.ux + (text_center.y - ln.mid.y) * ln.uy).abs();
-
-            let max_perp = (font_size_pt * 3.2).max(24.0);
-            if perp <= max_perp && along <= ln.len_pt * 0.35 {
-                let has_ticks = has_dimension_ticks(ln, entities);
-                let score = perp + along * 0.5 - if has_ticks { 15.0 } else { 0.0 };
-                if best_line.map_or(true, |(_, _, best_s)| score < best_s) {
-                    best_line = Some((ln, has_ticks, score));
-                }
-            }
-        }
-
-        let Some((matched_line, has_ticks, _)) = best_line else {
+        let Some(matched) = match_dimension_line_for_text(
+            *position,
+            *width_pt,
+            *font_size_pt,
+            *rotation_rad,
+            &lines,
+            entities,
+        ) else {
             continue;
         };
 
         // Test which candidate unit interpretation snaps cleanly to a standard architectural scale
         let mut best_match: Option<(u32, f64, &str, f64)> = None;
         for (meters, unit_label) in &candidates_m {
-            let raw_m_per_pt = meters / matched_line.len_pt;
+            let raw_m_per_pt = meters / matched.drawn_length_pt;
             let raw_denom = raw_m_per_pt / M_PER_PT;
             for &std_denom in STANDARD_ARCHITECTURAL_SCALES {
                 let rel_err = ((raw_denom - std_denom as f64) / std_denom as f64).abs();
@@ -302,58 +390,77 @@ fn collect_dimension_callout_evidence(entities: &[CadEntity], out: &mut Vec<Scal
         }
 
         if let Some((denom, meters, unit_label, rel_err)) = best_match {
-            let base_conf = if has_ticks { 0.92 } else { 0.84 };
+            let base_conf = if matched.has_ticks { 0.92 } else { 0.84 };
             let conf = (base_conf * (1.0 - rel_err * 6.0)).clamp(0.50, 0.94);
             out.push(ScaleEvidence {
                 kind: ScaleEvidenceKind::DimensionCallout,
                 implied_scale_denominator: denom,
-                implied_meter_per_pdf_point: meters / matched_line.len_pt,
+                implied_meter_per_pdf_point: meters / matched.drawn_length_pt,
                 confidence: conf,
                 description_he: format!(
                     "קו מידה \"{}\" ({meters:.2} מ׳, {unit_label}) באורך {:.2} נק׳ מתאים לקנ״מ 1:{denom}",
                     text.trim(),
-                    matched_line.len_pt
+                    matched.drawn_length_pt
                 ),
                 description_en: format!(
                     "Dimension callout \"{}\" ({meters:.2} m, {unit_label}) over {:.2} pt vector line matches 1:{denom}",
                     text.trim(),
-                    matched_line.len_pt
+                    matched.drawn_length_pt
                 ),
-                location_pt: Some(matched_line.mid),
+                location_pt: Some(matched.dim_line_point),
             });
         }
     }
 }
 
-fn has_dimension_ticks(dim_line: &LineCandidate, entities: &[CadEntity]) -> bool {
+pub(crate) fn has_dimension_ticks(dim_line: &DimLineCandidate, entities: &[CadEntity]) -> bool {
     let mut ticks_at_p0 = false;
     let mut ticks_at_p1 = false;
-    for ent in entities {
-        if let CadEntity::Line { start, end, .. } = ent {
-            let len = start.distance_to(*end);
-            if !(1.5..=28.0).contains(&len) {
-                continue;
-            }
-            let near_p0 = start.distance_to(dim_line.p0) <= 3.5
-                || end.distance_to(dim_line.p0) <= 3.5
-                || point_to_segment_dist(dim_line.p0, *start, *end) <= 2.5;
-            let near_p1 = start.distance_to(dim_line.p1) <= 3.5
-                || end.distance_to(dim_line.p1) <= 3.5
-                || point_to_segment_dist(dim_line.p1, *start, *end) <= 2.5;
-            if near_p0 || near_p1 {
-                // Ensure tick is angled relative to dimension line (typically 45° or 90°)
-                let dx = (end.x - start.x) / len;
-                let dy = (end.y - start.y) / len;
-                let dot = (dx * dim_line.ux + dy * dim_line.uy).abs();
-                if dot <= 0.85 {
-                    if near_p0 {
-                        ticks_at_p0 = true;
-                    }
-                    if near_p1 {
-                        ticks_at_p1 = true;
+    for (idx, ent) in entities.iter().enumerate() {
+        if idx == dim_line.entity_index {
+            continue;
+        }
+        match ent {
+            CadEntity::Line { start, end, .. } => {
+                let len = start.distance_to(*end);
+                if !(1.5..=28.0).contains(&len) {
+                    continue;
+                }
+                let near_p0 = start.distance_to(dim_line.p0) <= 3.5
+                    || end.distance_to(dim_line.p0) <= 3.5
+                    || point_to_segment_dist(dim_line.p0, *start, *end) <= 2.5;
+                let near_p1 = start.distance_to(dim_line.p1) <= 3.5
+                    || end.distance_to(dim_line.p1) <= 3.5
+                    || point_to_segment_dist(dim_line.p1, *start, *end) <= 2.5;
+                if near_p0 || near_p1 {
+                    // Ensure tick/extension/arrow barb is angled relative to dimension line
+                    let dx = (end.x - start.x) / len;
+                    let dy = (end.y - start.y) / len;
+                    let dot = (dx * dim_line.ux + dy * dim_line.uy).abs();
+                    if dot <= 0.96 {
+                        if near_p0 {
+                            ticks_at_p0 = true;
+                        }
+                        if near_p1 {
+                            ticks_at_p1 = true;
+                        }
                     }
                 }
             }
+            // Filled triangular arrowheads are emitted as 3-vertex Hatches touching p0/p1.
+            CadEntity::Hatch { loops, .. } => {
+                if let Some(lp) = loops.first() {
+                    if lp.len() == 3 || lp.len() == 4 {
+                        if lp.iter().any(|p| p.distance_to(dim_line.p0) <= 4.0) {
+                            ticks_at_p0 = true;
+                        }
+                        if lp.iter().any(|p| p.distance_to(dim_line.p1) <= 4.0) {
+                            ticks_at_p1 = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
     ticks_at_p0 && ticks_at_p1
@@ -370,7 +477,7 @@ fn point_to_segment_dist(p: Point2, a: Point2, b: Point2) -> f64 {
     p.distance_to(Point2::new(a.x + t * abx, a.y + t * aby))
 }
 
-fn parse_dimension_callout_meters(raw: &str) -> Vec<(f64, &'static str)> {
+pub fn parse_dimension_callout_meters(raw: &str) -> Vec<(f64, &'static str)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains(':') || trimmed.contains('/') {
         return Vec::new();
@@ -437,6 +544,64 @@ fn parse_dimension_callout_meters(raw: &str) -> Vec<(f64, &'static str)> {
             out
         }
     }
+}
+
+/// Parses a signed architectural spot-elevation marker (`"±0.00"`, `"+3.20"`, `"-1.50"`,
+/// `"± 0.00"`, or prefixed with a Hebrew/English label such as `"מפלס ±0.00"`).
+/// Returns the elevation value in meters when a valid signed decimal elevation is present.
+pub fn parse_spot_elevation_m(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Check each whitespace-separated token so both standalone "±0.00" and "מפלס +3.20" match.
+    for tok in trimmed.split_whitespace() {
+        let stripped = tok
+            .trim_end_matches("מ׳")
+            .trim_end_matches("מ'")
+            .trim_end_matches('m')
+            .trim_matches(|c| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'));
+        let (sign, rest) = if let Some(r) = stripped.strip_prefix('±') {
+            (0.0, r)
+        } else if let Some(r) = stripped
+            .strip_prefix("+-")
+            .or_else(|| stripped.strip_prefix("-+"))
+        {
+            (0.0, r)
+        } else if let Some(r) = stripped.strip_prefix('+') {
+            (1.0, r)
+        } else if let Some(r) = stripped
+            .strip_prefix('-')
+            .or_else(|| stripped.strip_prefix('–'))
+        {
+            (-1.0, r)
+        } else {
+            continue;
+        };
+        if !rest.contains('.') {
+            continue;
+        }
+        let mut parts = rest.split('.');
+        let int_part = parts.next()?;
+        let frac_part = parts.next()?;
+        if parts.next().is_some()
+            || int_part.is_empty()
+            || frac_part.is_empty()
+            || !int_part.chars().all(|c| c.is_ascii_digit())
+            || !frac_part.chars().all(|c| c.is_ascii_digit())
+        {
+            continue;
+        }
+        if let Ok(mag) = rest.parse::<f64>() {
+            if mag.is_finite() && mag <= 9999.0 {
+                if sign == 0.0 {
+                    return Some(if mag.abs() < 1e-9 { 0.0 } else { mag });
+                }
+                return Some(sign * mag);
+            }
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------

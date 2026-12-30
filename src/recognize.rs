@@ -9,6 +9,10 @@
 //! This module reconstructs exact `Circle`, `Arc`, joined dashed `Line`, `Polyline`, and
 //! `Hatch` entities within strict geometric residual tolerances.
 
+use crate::scale::{
+    collect_dim_line_candidates, match_dimension_line_for_text, parse_dimension_callout_meters,
+    parse_spot_elevation_m,
+};
 use crate::types::{
     normalize_angle_positive, ArcSourceKind, CadEntity, ColorRgba, Point2, ReconstructionStats,
     StrokeStyle,
@@ -387,6 +391,71 @@ pub fn reconstruct_cad_entities(
             layer: tr.layer.clone(),
         });
     }
+
+    // 6. Recognize structured vector `Dimension` and `SpotElevation` annotations.
+    let dim_lines = collect_dim_line_candidates(&entities);
+    let mut derived: Vec<CadEntity> = Vec::new();
+    for ent in &entities {
+        let CadEntity::Text {
+            text,
+            position,
+            width_pt,
+            font_size_pt,
+            rotation_rad,
+            color,
+            layer,
+            ..
+        } = ent
+        else {
+            continue;
+        };
+
+        if let Some(elev_m) = parse_spot_elevation_m(text) {
+            stats.recognized_spot_elevations += 1;
+            derived.push(CadEntity::SpotElevation {
+                id: alloc_id("spot-elev"),
+                position: *position,
+                text: text.trim().to_string(),
+                elevation_m: elev_m,
+                layer: layer.clone(),
+                color: *color,
+            });
+            continue;
+        }
+
+        if parse_dimension_callout_meters(text).is_empty() || dim_lines.is_empty() {
+            continue;
+        }
+
+        if let Some(matched) = match_dimension_line_for_text(
+            *position,
+            *width_pt,
+            *font_size_pt,
+            *rotation_rad,
+            &dim_lines,
+            &entities,
+        ) {
+            let line_style = match &entities[matched.line_entity_index] {
+                CadEntity::Line { style, .. } => style.clone(),
+                _ => StrokeStyle::default(),
+            };
+            let trimmed = text.trim().to_string();
+            stats.recognized_dimensions += 1;
+            derived.push(CadEntity::Dimension {
+                id: alloc_id("dim"),
+                p1: matched.p1,
+                p2: matched.p2,
+                dim_line_point: matched.dim_line_point,
+                drawn_length_pt: matched.drawn_length_pt,
+                written_text: trimmed.clone(),
+                written_override: Some(trimmed),
+                has_ticks: matched.has_ticks,
+                layer: layer.clone(),
+                style: line_style,
+            });
+        }
+    }
+    entities.extend(derived);
 
     (entities, stats)
 }

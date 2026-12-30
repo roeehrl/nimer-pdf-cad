@@ -10,7 +10,9 @@
 //! - Text objects (`BT`..`ET`, `Tf`, `Tc`, `Tw`, `Tz`, `TL`, `Ts`, `Tm`, `Td`, `TD`, `T*`, `Tj`, `TJ`, `'`, `"`)
 //!   with full `/ToUnicode` CMap + `/Differences` + UTF-16BE + Windows-1255 Hebrew decoding and BiDi visual/logical detection.
 
-use crate::font::{contains_hebrew, is_hebrew_char, visual_to_logical_rtl};
+use crate::font::{
+    contains_hebrew, is_hebrew_char, layout_bidi_visual_order, visual_to_logical_rtl,
+};
 use crate::recognize::{
     reconstruct_cad_entities, RawPaintedPath, RawSegment, RawSubpath, RawTextRun, RecognizeConfig,
 };
@@ -459,7 +461,7 @@ fn parse_pdf_font(doc: &Document, fallback_key: &str, fd: &Dictionary) -> Parsed
     // Parse `/ToUnicode` CMap stream
     if let Ok(tu_obj) = fd.get(b"ToUnicode") {
         if let Some(stream) = resolve_stream(doc, tu_obj) {
-            if let Ok(cmap_bytes) = decompress_pdf_stream(stream) {
+            if let Ok(cmap_bytes) = decompress_pdf_stream_with_doc(doc, stream) {
                 let cmap_text = String::from_utf8_lossy(&cmap_bytes);
                 let (cmap, two_byte_cs) = parse_tounicode_cmap(&cmap_text);
                 font.cmap = cmap;
@@ -588,7 +590,7 @@ pub fn parse_tounicode_cmap(cmap_src: &str) -> (BTreeMap<u32, String>, bool) {
                         if let Some(base_str) = decode_utf16be_hex(dst_start_hex) {
                             let mut chars: Vec<u32> = base_str.chars().map(|c| c as u32).collect();
                             if !chars.is_empty() {
-                                for offset in 0..=(hi.saturating_sub(lo)).min(4096) {
+                                for offset in 0..=(hi.saturating_sub(lo)).min(65536) {
                                     let mut cur_chars = chars.clone();
                                     if let Some(last) = cur_chars.last_mut() {
                                         *last += offset;
@@ -782,11 +784,16 @@ fn glyph_name_to_unicode(gname: &str) -> Option<String> {
 fn decode_win1255_byte(b: u8) -> char {
     match b {
         0x20..=0x7E => b as char,
-        0xC0..=0xDA => b as char,
-        0xE0..=0xFA => char::from_u32(0x05D0 + (b - 0xE0) as u32).unwrap_or('?'),
+        0x96 => '–',
+        0x97 => '—',
+        0xA4 => '₪',
+        0xAA => '×',
         0xB0 => '°',
         0xB1 => '±',
         0xB2 => '²',
+        0xB3 => '³',
+        0xC0..=0xDA => b as char,
+        0xE0..=0xFA => char::from_u32(0x05D0 + (b - 0xE0) as u32).unwrap_or('?'),
         _ => b as char,
     }
 }
@@ -902,6 +909,7 @@ struct StreamInterpreter<'a> {
     painted_paths: Vec<RawPaintedPath>,
     text_runs: Vec<RawTextRun>,
     discovered_layers: Vec<String>,
+    active_xobjects: BTreeSet<ObjectId>,
     report: &'a mut FileReport,
 }
 
@@ -929,6 +937,7 @@ impl<'a> StreamInterpreter<'a> {
             painted_paths: Vec::new(),
             text_runs: Vec::new(),
             discovered_layers: Vec::new(),
+            active_xobjects: BTreeSet::new(),
             report,
         }
     }
@@ -999,7 +1008,7 @@ impl<'a> StreamInterpreter<'a> {
         resources: &ScopeResources,
         depth: usize,
     ) -> Result<(), PdfCadError> {
-        if depth > 16 || content_bytes.is_empty() {
+        if depth > 64 || content_bytes.is_empty() {
             return Ok(());
         }
         let content = Content::decode(content_bytes)
@@ -1283,7 +1292,8 @@ impl<'a> StreamInterpreter<'a> {
                 "Do" => {
                     if let Some(xname) = args.first().and_then(|o| obj_as_name(self.doc, o)) {
                         if let Some(&xid) = resources.xobjects.get(&xname) {
-                            if let Ok(Object::Stream(ref xstream)) = self.doc.get_object(xid) {
+                            if let Some(xstream) = resolve_stream(self.doc, &Object::Reference(xid))
+                            {
                                 let subtype = xstream
                                     .dict
                                     .get(b"Subtype")
@@ -1291,6 +1301,13 @@ impl<'a> StreamInterpreter<'a> {
                                     .and_then(|o| obj_as_name(self.doc, o))
                                     .unwrap_or_default();
                                 if subtype == "Form" {
+                                    if !self.active_xobjects.insert(xid) {
+                                        self.report.warnings.push(format!(
+                                            "Circular Form XObject reference detected for {xname} ({}:{})",
+                                            xid.0, xid.1
+                                        ));
+                                        continue;
+                                    }
                                     self.state_stack.push(self.state.clone());
                                     if let Ok(m_obj) = xstream.dict.get(b"Matrix") {
                                         if let Some(arr) = resolve_array(self.doc, m_obj) {
@@ -1313,12 +1330,20 @@ impl<'a> StreamInterpreter<'a> {
                                             )
                                         })
                                         .unwrap_or_else(|| resources.clone());
-                                    if let Ok(bytes) = decompress_pdf_stream(xstream) {
-                                        self.execute_content_bytes(&bytes, &form_res, depth + 1)?;
-                                    }
+                                    let exec_res =
+                                        match decompress_pdf_stream_with_doc(self.doc, xstream) {
+                                            Ok(bytes) => self.execute_content_bytes(
+                                                &bytes,
+                                                &form_res,
+                                                depth + 1,
+                                            ),
+                                            Err(_) => Ok(()),
+                                        };
                                     if let Some(prev) = self.state_stack.pop() {
                                         self.state = prev;
                                     }
+                                    self.active_xobjects.remove(&xid);
+                                    exec_res?;
                                 } else if subtype == "Image" {
                                     self.report.counts.kept_opaque += 1;
                                     self.report.items.push(ReportItem {
@@ -1590,43 +1615,162 @@ fn coalesce_adjacent_text_runs(runs: Vec<RawTextRun>) -> Vec<RawTextRun> {
     if runs.len() <= 1 {
         return runs;
     }
-    let mut out: Vec<RawTextRun> = Vec::with_capacity(runs.len());
-    for run in runs {
-        if let Some(prev) = out.last_mut() {
-            let same_style = prev.layer == run.layer
-                && (prev.font_size_pt - run.font_size_pt).abs() <= 0.35
-                && (prev.rotation_rad - run.rotation_rad).abs() <= 0.03;
-            if same_style {
-                let ux = prev.rotation_rad.cos();
-                let uy = prev.rotation_rad.sin();
-                let dx = run.position.x - prev.position.x;
-                let dy = run.position.y - prev.position.y;
-                let along = dx * ux + dy * uy;
-                let perp = (dx * (-uy) + dy * ux).abs();
-                let gap = along - prev.width_pt;
-                // Only coalesce tight character-by-character LTR runs on exact baseline
-                if !prev.contains_hebrew
-                    && !run.contains_hebrew
-                    && perp <= prev.font_size_pt * 0.15
-                    && gap >= -0.5
-                    && gap <= prev.font_size_pt * 0.55
-                {
-                    if gap > prev.font_size_pt * 0.18
-                        && !prev.text.ends_with(' ')
-                        && !run.text.starts_with(' ')
-                    {
-                        prev.text.push(' ');
-                        prev.raw_text.push(' ');
-                    }
-                    prev.text.push_str(&run.text);
-                    prev.raw_text.push_str(&run.raw_text);
-                    prev.width_pt = along + run.width_pt;
+
+    // 1. Group runs sharing `(layer, font_size, rotation, baseline_y)` so that logical-order
+    //    RTL Hebrew + embedded LTR number jumps (e.g. "מפלס" followed by "+3.20" to its left)
+    //    are brought together before visual left-to-right gap splitting.
+    let mut baselines: Vec<Vec<(f64, usize, RawTextRun)>> = Vec::new();
+    for (stream_idx, run) in runs.into_iter().enumerate() {
+        let ux = run.rotation_rad.cos();
+        let uy = run.rotation_rad.sin();
+        let proj_x = run.position.x * ux + run.position.y * uy;
+        let base_y = run.position.x * (-uy) + run.position.y * ux;
+
+        let target = baselines.iter_mut().find(|group| {
+            let ref_r = &group[0].2;
+            let ref_ux = ref_r.rotation_rad.cos();
+            let ref_uy = ref_r.rotation_rad.sin();
+            let ref_y = ref_r.position.x * (-ref_uy) + ref_r.position.y * ref_ux;
+            let fs = ref_r.font_size_pt.max(run.font_size_pt);
+            ref_r.layer == run.layer
+                && (ref_r.font_size_pt - run.font_size_pt).abs() <= 0.35
+                && (ref_r.rotation_rad - run.rotation_rad).abs() <= 0.03
+                && (ref_y - base_y).abs() <= fs * 0.25
+        });
+
+        if let Some(group) = target {
+            group.push((proj_x, stream_idx, run));
+        } else {
+            baselines.push(vec![(proj_x, stream_idx, run)]);
+        }
+    }
+
+    // 2. Within each baseline group, sort left-to-right by visual `proj_x` and split into
+    //    contiguous adjacent clusters wherever visual gap exceeds `max_gap`.
+    let mut clusters: Vec<Vec<(f64, usize, RawTextRun)>> = Vec::new();
+    for mut group in baselines {
+        group.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut cur_cluster: Vec<(f64, usize, RawTextRun)> = Vec::new();
+        let mut cur_max_end = f64::NEG_INFINITY;
+
+        for item in group {
+            let (proj_x, _, ref run) = item;
+            if let Some((_, _, ref prev)) = cur_cluster.last() {
+                let fs = prev.font_size_pt.max(run.font_size_pt);
+                let gap = proj_x - cur_max_end;
+                let max_gap = if prev.contains_hebrew || run.contains_hebrew {
+                    fs * 0.80
+                } else {
+                    fs * 0.55
+                };
+                if gap <= max_gap && gap >= -fs * 0.40 {
+                    cur_max_end = cur_max_end.max(proj_x + run.width_pt.max(0.0));
+                    cur_cluster.push(item);
                     continue;
                 }
+                clusters.push(std::mem::take(&mut cur_cluster));
             }
+            cur_max_end = proj_x + run.width_pt.max(0.0);
+            cur_cluster.push(item);
         }
-        out.push(run);
+        if !cur_cluster.is_empty() {
+            clusters.push(cur_cluster);
+        }
     }
+
+    // Restore deterministic baseline ordering by earliest stream index.
+    clusters.sort_by_key(|c| c.iter().map(|(_, idx, _)| *idx).min().unwrap_or(0));
+
+    let mut out = Vec::with_capacity(clusters.len());
+    for cluster in clusters {
+        if cluster.len() == 1 {
+            out.push(cluster.into_iter().next().unwrap().2);
+            continue;
+        }
+
+        let rot = cluster[0].2.rotation_rad;
+        let fs = cluster[0].2.font_size_pt;
+        let any_hebrew = cluster.iter().any(|(_, _, r)| r.contains_hebrew);
+
+        let mut stream_ordered: Vec<&(f64, usize, RawTextRun)> = cluster.iter().collect();
+        stream_ordered.sort_by_key(|(_, idx, _)| *idx);
+        let raw_concat: String = stream_ordered
+            .iter()
+            .map(|(_, _, r)| r.raw_text.as_str())
+            .collect();
+
+        let min_proj = cluster[0].0;
+        let max_end = cluster
+            .iter()
+            .map(|(p, _, r)| p + r.width_pt.max(0.0))
+            .fold(f64::NEG_INFINITY, f64::max);
+        let leftmost_pos = cluster[0].2.position;
+        let font_name = cluster[0].2.font_name.clone();
+        let color = cluster[0].2.color;
+        let layer = cluster[0].2.layer.clone();
+
+        if !any_hebrew {
+            let mut text = String::new();
+            let mut prev_end = min_proj;
+            for (i, (p, _, r)) in cluster.iter().enumerate() {
+                if i > 0 {
+                    let gap = p - prev_end;
+                    if gap > fs * 0.18 && !text.ends_with(' ') && !r.text.starts_with(' ') {
+                        text.push(' ');
+                    }
+                }
+                text.push_str(&r.text);
+                prev_end = prev_end.max(p + r.width_pt.max(0.0));
+            }
+            out.push(RawTextRun {
+                text,
+                raw_text: raw_concat,
+                contains_hebrew: false,
+                position: leftmost_pos,
+                width_pt: (max_end - min_proj).max(0.0),
+                font_size_pt: fs,
+                rotation_rad: rot,
+                font_name,
+                color,
+                layer,
+            });
+        } else {
+            let mut visual = String::new();
+            let mut prev_end = min_proj;
+            for (i, (p, _, r)) in cluster.iter().enumerate() {
+                let visual_piece: String = if r.contains_hebrew && r.text.chars().count() > 1 {
+                    layout_bidi_visual_order(&r.text)
+                        .into_iter()
+                        .map(|(_, ch)| ch)
+                        .collect()
+                } else {
+                    r.text.clone()
+                };
+                if i > 0 {
+                    let gap = p - prev_end;
+                    if gap > fs * 0.18 && !visual.ends_with(' ') && !visual_piece.starts_with(' ') {
+                        visual.push(' ');
+                    }
+                }
+                visual.push_str(&visual_piece);
+                prev_end = prev_end.max(p + r.width_pt.max(0.0));
+            }
+            let logical = visual_to_logical_rtl(&visual);
+            out.push(RawTextRun {
+                text: logical,
+                raw_text: raw_concat,
+                contains_hebrew: true,
+                position: leftmost_pos,
+                width_pt: (max_end - min_proj).max(0.0),
+                font_size_pt: fs,
+                rotation_rad: rot,
+                font_name,
+                color,
+                layer,
+            });
+        }
+    }
+
     out
 }
 
@@ -1717,11 +1861,13 @@ fn summarize_sheet_layers(
                         | crate::types::CadEntity::Polyline { style, .. }
                         | crate::types::CadEntity::Arc { style, .. }
                         | crate::types::CadEntity::Circle { style, .. }
-                        | crate::types::CadEntity::CubicBezier { style, .. } => {
+                        | crate::types::CadEntity::CubicBezier { style, .. }
+                        | crate::types::CadEntity::Dimension { style, .. } => {
                             first_color = style.color;
                             first_width_mm = style.line_width_mm;
                         }
-                        crate::types::CadEntity::Text { color, .. } => {
+                        crate::types::CadEntity::Text { color, .. }
+                        | crate::types::CadEntity::SpotElevation { color, .. } => {
                             first_color = *color;
                         }
                         crate::types::CadEntity::Hatch { fill_color, .. } => {
@@ -1751,42 +1897,559 @@ fn summarize_sheet_layers(
 // ---------------------------------------------------------------------------
 
 pub fn decompress_pdf_stream(stream: &Stream) -> Result<Vec<u8>, PdfCadError> {
+    decompress_pdf_stream_inner(None, stream)
+}
+
+/// Decompress a PDF stream while resolving indirect `/Filter` and `/DecodeParms` references
+/// against `doc`. Supports full chained `/Filter [...]` pipelines and TIFF/PNG predictors.
+pub fn decompress_pdf_stream_with_doc(
+    doc: &Document,
+    stream: &Stream,
+) -> Result<Vec<u8>, PdfCadError> {
+    decompress_pdf_stream_inner(Some(doc), stream)
+}
+
+#[derive(Debug, Clone, Default)]
+struct DecodeParms {
+    predictor: i64,
+    colors: usize,
+    bits_per_component: usize,
+    columns: usize,
+    early_change: i64,
+}
+
+impl DecodeParms {
+    fn from_dict(dict: &Dictionary) -> Self {
+        Self {
+            predictor: dict
+                .get(b"Predictor")
+                .ok()
+                .and_then(obj_as_i64)
+                .unwrap_or(1),
+            colors: dict
+                .get(b"Colors")
+                .ok()
+                .and_then(obj_as_i64)
+                .unwrap_or(1)
+                .max(1) as usize,
+            bits_per_component: dict
+                .get(b"BitsPerComponent")
+                .ok()
+                .and_then(obj_as_i64)
+                .unwrap_or(8)
+                .max(1) as usize,
+            columns: dict
+                .get(b"Columns")
+                .ok()
+                .and_then(obj_as_i64)
+                .unwrap_or(1)
+                .max(1) as usize,
+            early_change: dict
+                .get(b"EarlyChange")
+                .ok()
+                .and_then(obj_as_i64)
+                .unwrap_or(1)
+                .clamp(0, 1),
+        }
+    }
+
+    fn identity() -> Self {
+        Self {
+            predictor: 1,
+            colors: 1,
+            bits_per_component: 8,
+            columns: 1,
+            early_change: 1,
+        }
+    }
+}
+
+fn decompress_pdf_stream_inner(
+    doc: Option<&Document>,
+    stream: &Stream,
+) -> Result<Vec<u8>, PdfCadError> {
     if !stream.dict.has(b"Filter") {
         return Ok(stream.content.clone());
     }
-    let filter_name = stream
-        .dict
-        .get(b"Filter")
-        .ok()
-        .and_then(|o| match o {
-            Object::Name(n) => Some(String::from_utf8_lossy(n).to_string()),
-            Object::Array(arr) => arr.first().and_then(|first| match first {
-                Object::Name(n) => Some(String::from_utf8_lossy(n).to_string()),
-                _ => None,
-            }),
-            _ => None,
-        })
-        .unwrap_or_default();
 
-    if filter_name == "FlateDecode" || filter_name == "Fl" {
-        let mut out = Vec::new();
-        let mut zlib = ZlibDecoder::new(stream.content.as_slice());
-        if zlib.read_to_end(&mut out).is_ok() {
-            return Ok(out);
-        }
-        out.clear();
-        let mut raw_deflate = DeflateDecoder::new(stream.content.as_slice());
-        if raw_deflate.read_to_end(&mut out).is_ok() {
-            return Ok(out);
-        }
-        return Err(PdfCadError::PdfParse(
-            "Failed to decompress FlateDecode PDF stream".to_string(),
-        ));
+    let filter_obj = match (doc, stream.dict.get(b"Filter").ok()) {
+        (Some(d), Some(o)) => resolve_obj(d, o),
+        (None, Some(o)) => o,
+        _ => return Ok(stream.content.clone()),
+    };
+
+    let filters: Vec<String> = match filter_obj {
+        Object::Name(n) => vec![String::from_utf8_lossy(n).into_owned()],
+        Object::Array(arr) => arr
+            .iter()
+            .filter_map(|item| {
+                let resolved = match doc {
+                    Some(d) => resolve_obj(d, item),
+                    None => item,
+                };
+                match resolved {
+                    Object::Name(n) => Some(String::from_utf8_lossy(n).into_owned()),
+                    _ => None,
+                }
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+
+    if filters.is_empty() {
+        return Ok(stream.content.clone());
     }
 
-    stream
-        .decompressed_content()
-        .or_else(|_| Ok(stream.content.clone()))
+    let parms_obj = stream.dict.get(b"DecodeParms").ok().map(|o| match doc {
+        Some(d) => resolve_obj(d, o),
+        None => o,
+    });
+
+    let parms_list: Vec<DecodeParms> = match parms_obj {
+        Some(Object::Dictionary(d)) => vec![DecodeParms::from_dict(d)],
+        Some(Object::Array(arr)) => arr
+            .iter()
+            .map(|item| {
+                let resolved = match doc {
+                    Some(d) => resolve_obj(d, item),
+                    None => item,
+                };
+                match resolved {
+                    Object::Dictionary(d) => DecodeParms::from_dict(d),
+                    _ => DecodeParms::identity(),
+                }
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+
+    let mut data = stream.content.clone();
+    for (idx, filter) in filters.iter().enumerate() {
+        let parms = parms_list
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(DecodeParms::identity);
+        data = match filter.as_str() {
+            "FlateDecode" | "Fl" => {
+                let decoded = decode_flate(&data)?;
+                apply_predictor(decoded, &parms)?
+            }
+            "LZWDecode" | "LZW" => {
+                let decoded = decode_lzw(&data, parms.early_change)?;
+                apply_predictor(decoded, &parms)?
+            }
+            "ASCII85Decode" | "A85" => decode_ascii85(&data)?,
+            "ASCIIHexDecode" | "AHx" => decode_ascii_hex(&data)?,
+            "RunLengthDecode" | "RL" => decode_run_length(&data)?,
+            _ => {
+                // Delegate any remaining filter (e.g. single-filter image streams) to lopdf.
+                if filters.len() == 1 {
+                    return stream
+                        .decompressed_content()
+                        .or_else(|_| Ok(stream.content.clone()));
+                }
+                return Err(PdfCadError::PdfParse(format!(
+                    "Unsupported PDF filter '{filter}' in filter chain"
+                )));
+            }
+        };
+    }
+
+    Ok(data)
+}
+
+fn decode_flate(input: &[u8]) -> Result<Vec<u8>, PdfCadError> {
+    let mut out = Vec::new();
+    let mut zlib = ZlibDecoder::new(input);
+    if zlib.read_to_end(&mut out).is_ok() {
+        return Ok(out);
+    }
+    out.clear();
+    let mut raw_deflate = DeflateDecoder::new(input);
+    if raw_deflate.read_to_end(&mut out).is_ok() {
+        return Ok(out);
+    }
+    Err(PdfCadError::PdfParse(
+        "Failed to decompress FlateDecode PDF stream".to_string(),
+    ))
+}
+
+/// Clean-room MSB-first PDF `/LZWDecode` decoder (ISO 32000-1 §7.4.4.2).
+fn decode_lzw(input: &[u8], early_change: i64) -> Result<Vec<u8>, PdfCadError> {
+    const CLEAR_CODE: u32 = 256;
+    const EOD_CODE: u32 = 257;
+
+    let mut bit_pos: usize = 0;
+    let total_bits = input.len() * 8;
+
+    let read_bits = |pos: &mut usize, width: u32| -> Option<u32> {
+        if *pos + (width as usize) > total_bits {
+            return None;
+        }
+        let mut val: u32 = 0;
+        for _ in 0..width {
+            let byte = input[*pos / 8];
+            let shift = 7 - (*pos % 8);
+            val = (val << 1) | (((byte >> shift) & 1) as u32);
+            *pos += 1;
+        }
+        Some(val)
+    };
+
+    let mut table: Vec<Vec<u8>> = (0..=255).map(|b| vec![b as u8]).collect();
+    table.push(Vec::new()); // 256: CLEAR
+    table.push(Vec::new()); // 257: EOD
+
+    let mut code_width: u32 = 9;
+    let mut prev_entry: Option<Vec<u8>> = None;
+    let mut out = Vec::new();
+    let early = early_change as usize;
+
+    while let Some(code) = read_bits(&mut bit_pos, code_width) {
+        if code == EOD_CODE {
+            break;
+        }
+        if code == CLEAR_CODE {
+            table.truncate(258);
+            code_width = 9;
+            prev_entry = None;
+            continue;
+        }
+
+        let entry = if (code as usize) < table.len() {
+            table[code as usize].clone()
+        } else if (code as usize) == table.len() {
+            match prev_entry {
+                Some(ref prev) if !prev.is_empty() => {
+                    let mut e = prev.clone();
+                    e.push(prev[0]);
+                    e
+                }
+                _ => {
+                    return Err(PdfCadError::PdfParse(
+                        "Invalid LZWDecode stream: missing previous entry".to_string(),
+                    ));
+                }
+            }
+        } else {
+            return Err(PdfCadError::PdfParse(format!(
+                "Invalid LZWDecode code {code} (table size {})",
+                table.len()
+            )));
+        };
+
+        out.extend_from_slice(&entry);
+
+        if let Some(ref prev) = prev_entry {
+            if table.len() < 4096 {
+                let mut combined = prev.clone();
+                combined.push(entry[0]);
+                table.push(combined);
+                let threshold = (1usize << code_width).saturating_sub(early);
+                if table.len() >= threshold && code_width < 12 {
+                    code_width += 1;
+                }
+            }
+        }
+        prev_entry = Some(entry);
+    }
+
+    Ok(out)
+}
+
+/// Clean-room PDF `/ASCII85Decode` decoder (ISO 32000-1 §7.4.3).
+fn decode_ascii85(input: &[u8]) -> Result<Vec<u8>, PdfCadError> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut group = [0_u32; 5];
+    let mut count = 0usize;
+    let mut i = 0usize;
+
+    while i < input.len() {
+        let b = input[i];
+        i += 1;
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'~' {
+            // End-of-data marker `~>`
+            if i < input.len() && input[i] == b'>' {
+                break;
+            }
+            return Err(PdfCadError::PdfParse(
+                "Invalid ASCII85Decode stream: '~' not followed by '>'".to_string(),
+            ));
+        }
+        if b == b'z' {
+            if count != 0 {
+                return Err(PdfCadError::PdfParse(
+                    "Invalid ASCII85Decode stream: 'z' inside partial group".to_string(),
+                ));
+            }
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
+        if !(b'!'..=b'u').contains(&b) {
+            return Err(PdfCadError::PdfParse(format!(
+                "Invalid ASCII85Decode byte: 0x{b:02X}"
+            )));
+        }
+        group[count] = (b - b'!') as u32;
+        count += 1;
+        if count == 5 {
+            let val: u64 = (((group[0] as u64 * 85 + group[1] as u64) * 85 + group[2] as u64) * 85
+                + group[3] as u64)
+                * 85
+                + group[4] as u64;
+            if val > u32::MAX as u64 {
+                return Err(PdfCadError::PdfParse(
+                    "Invalid ASCII85Decode tuple overflow".to_string(),
+                ));
+            }
+            out.extend_from_slice(&(val as u32).to_be_bytes());
+            count = 0;
+        }
+    }
+
+    if count > 0 {
+        if count == 1 {
+            return Err(PdfCadError::PdfParse(
+                "Invalid ASCII85Decode stream: truncated single byte".to_string(),
+            ));
+        }
+        for slot in &mut group[count..5] {
+            *slot = 84;
+        }
+        let val: u64 = (((group[0] as u64 * 85 + group[1] as u64) * 85 + group[2] as u64) * 85
+            + group[3] as u64)
+            * 85
+            + group[4] as u64;
+        let bytes = (val.min(u32::MAX as u64) as u32).to_be_bytes();
+        out.extend_from_slice(&bytes[..count - 1]);
+    }
+
+    Ok(out)
+}
+
+/// Clean-room PDF `/ASCIIHexDecode` decoder (ISO 32000-1 §7.4.2).
+fn decode_ascii_hex(input: &[u8]) -> Result<Vec<u8>, PdfCadError> {
+    let mut out = Vec::with_capacity(input.len() / 2);
+    let mut high: Option<u8> = None;
+
+    for &b in input {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'>' {
+            break;
+        }
+        let nib = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => 10 + (b - b'a'),
+            b'A'..=b'F' => 10 + (b - b'A'),
+            _ => {
+                return Err(PdfCadError::PdfParse(format!(
+                    "Invalid ASCIIHexDecode byte: 0x{b:02X}"
+                )));
+            }
+        };
+        if let Some(h) = high.take() {
+            out.push((h << 4) | nib);
+        } else {
+            high = Some(nib);
+        }
+    }
+    if let Some(h) = high {
+        out.push(h << 4);
+    }
+    Ok(out)
+}
+
+/// Clean-room PDF `/RunLengthDecode` decoder (ISO 32000-1 §7.4.5).
+fn decode_run_length(input: &[u8]) -> Result<Vec<u8>, PdfCadError> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < input.len() {
+        let len_byte = input[i];
+        i += 1;
+        if len_byte == 128 {
+            break;
+        } else if len_byte <= 127 {
+            let count = (len_byte as usize) + 1;
+            if i + count > input.len() {
+                return Err(PdfCadError::PdfParse(
+                    "Truncated RunLengthDecode literal run".to_string(),
+                ));
+            }
+            out.extend_from_slice(&input[i..i + count]);
+            i += count;
+        } else {
+            if i >= input.len() {
+                return Err(PdfCadError::PdfParse(
+                    "Truncated RunLengthDecode repeat run".to_string(),
+                ));
+            }
+            let count = 257 - (len_byte as usize);
+            let val = input[i];
+            i += 1;
+            out.resize(out.len() + count, val);
+        }
+    }
+    Ok(out)
+}
+
+/// Post-decompression `/Predictor` decoding (ISO 32000-1 §7.4.4.4):
+/// `1` = identity, `2` = TIFF horizontal differencing, `10..=15` = PNG row filters `0..=4`.
+fn apply_predictor(data: Vec<u8>, parms: &DecodeParms) -> Result<Vec<u8>, PdfCadError> {
+    match parms.predictor {
+        1 => Ok(data),
+        2 => decode_tiff_predictor_2(&data, parms.colors, parms.bits_per_component, parms.columns),
+        10..=15 => {
+            decode_png_predictor(&data, parms.colors, parms.bits_per_component, parms.columns)
+        }
+        other => Err(PdfCadError::PdfParse(format!(
+            "Unsupported PDF stream /Predictor value: {other}"
+        ))),
+    }
+}
+
+fn decode_tiff_predictor_2(
+    data: &[u8],
+    colors: usize,
+    bpc: usize,
+    columns: usize,
+) -> Result<Vec<u8>, PdfCadError> {
+    let row_bits = columns * colors * bpc;
+    let row_bytes = row_bits.div_ceil(8);
+    if row_bytes == 0 || data.is_empty() {
+        return Ok(data.to_vec());
+    }
+    let mut out = data.to_vec();
+    match bpc {
+        8 => {
+            for row in out.chunks_mut(row_bytes) {
+                for i in colors..row.len() {
+                    row[i] = row[i].wrapping_add(row[i - colors]);
+                }
+            }
+        }
+        16 => {
+            let stride = colors * 2;
+            for row in out.chunks_mut(row_bytes) {
+                let mut i = stride;
+                while i + 1 < row.len() {
+                    let prev = u16::from_be_bytes([row[i - stride], row[i - stride + 1]]);
+                    let cur = u16::from_be_bytes([row[i], row[i + 1]]);
+                    let sum = cur.wrapping_add(prev).to_be_bytes();
+                    row[i] = sum[0];
+                    row[i + 1] = sum[1];
+                    i += 2;
+                }
+            }
+        }
+        _ => {
+            // Sub-byte or non-standard bit depth fallback (rare in CAD streams)
+            let bpp = (colors * bpc).div_ceil(8);
+            for row in out.chunks_mut(row_bytes) {
+                for i in bpp..row.len() {
+                    row[i] = row[i].wrapping_add(row[i - bpp]);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn decode_png_predictor(
+    data: &[u8],
+    colors: usize,
+    bpc: usize,
+    columns: usize,
+) -> Result<Vec<u8>, PdfCadError> {
+    let row_bytes = (columns * colors * bpc).div_ceil(8);
+    let bpp = (colors * bpc).div_ceil(8).max(1);
+    if row_bytes == 0 || data.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stride = row_bytes + 1;
+    let num_rows = data.len().div_ceil(stride);
+    let mut out = Vec::with_capacity(num_rows * row_bytes);
+    let mut prev_row = vec![0_u8; row_bytes];
+    let mut cur_row = vec![0_u8; row_bytes];
+
+    for chunk in data.chunks(stride) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let filter = chunk[0];
+        let src = &chunk[1..];
+        let row_len = src.len().min(row_bytes);
+        cur_row.fill(0);
+
+        match filter {
+            0 => {
+                // None
+                cur_row[..row_len].copy_from_slice(&src[..row_len]);
+            }
+            1 => {
+                // Sub
+                for i in 0..row_len {
+                    let left = if i >= bpp { cur_row[i - bpp] } else { 0 };
+                    cur_row[i] = src[i].wrapping_add(left);
+                }
+            }
+            2 => {
+                // Up
+                for i in 0..row_len {
+                    cur_row[i] = src[i].wrapping_add(prev_row[i]);
+                }
+            }
+            3 => {
+                // Average
+                for i in 0..row_len {
+                    let left = if i >= bpp { cur_row[i - bpp] } else { 0 } as u16;
+                    let up = prev_row[i] as u16;
+                    cur_row[i] = src[i].wrapping_add(((left + up) / 2) as u8);
+                }
+            }
+            4 => {
+                // Paeth
+                for i in 0..row_len {
+                    let left = if i >= bpp { cur_row[i - bpp] } else { 0 };
+                    let up = prev_row[i];
+                    let up_left = if i >= bpp { prev_row[i - bpp] } else { 0 };
+                    cur_row[i] = src[i].wrapping_add(paeth_predictor(left, up, up_left));
+                }
+            }
+            other => {
+                return Err(PdfCadError::PdfParse(format!(
+                    "Invalid PNG predictor row filter byte: {other}"
+                )));
+            }
+        }
+
+        out.extend_from_slice(&cur_row[..row_len]);
+        prev_row.copy_from_slice(&cur_row);
+    }
+
+    Ok(out)
+}
+
+#[inline]
+fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a as i32;
+    let bi = b as i32;
+    let ci = c as i32;
+    let p = ai + bi - ci;
+    let pa = (p - ai).abs();
+    let pb = (p - bi).abs();
+    let pc = (p - ci).abs();
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
 }
 
 fn collect_page_content_bytes(
@@ -1798,12 +2461,12 @@ fn collect_page_content_bytes(
     };
     let resolved = resolve_obj(doc, contents_obj);
     match resolved {
-        Object::Stream(s) => decompress_pdf_stream(s),
+        Object::Stream(s) => decompress_pdf_stream_with_doc(doc, s),
         Object::Array(arr) => {
             let mut combined = Vec::new();
             for item in arr {
                 if let Some(s) = resolve_stream(doc, item) {
-                    let part = decompress_pdf_stream(s)?;
+                    let part = decompress_pdf_stream_with_doc(doc, s)?;
                     combined.extend_from_slice(&part);
                     combined.push(b'\n');
                 }
@@ -1866,8 +2529,13 @@ fn resolve_inherited_resources<'a>(
 
 fn resolve_obj<'a>(doc: &'a Document, obj: &'a Object) -> &'a Object {
     let mut cur = obj;
-    for _ in 0..8 {
+    let mut seen: Vec<ObjectId> = Vec::new();
+    for _ in 0..64 {
         if let Object::Reference(oid) = cur {
+            if seen.contains(oid) {
+                break;
+            }
+            seen.push(*oid);
             if let Ok(next) = doc.get_object(*oid) {
                 cur = next;
                 continue;
